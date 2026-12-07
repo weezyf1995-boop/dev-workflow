@@ -18,6 +18,10 @@ _Avoid_: Guard, gate, sandbox
 The tripwire that runs a repository's own checks, named in `.claude/checks.json`, at three moments: after an edit, when a builder subagent stops, and when the session stops after a landing.
 _Avoid_: Test hook, suite gate, CI
 
+**Block cap**:
+The number of times a tripwire blocks the same stop before it lets the stop through with a message naming the failure.
+_Avoid_: Retry limit, loop guard
+
 **Mechanism**:
 A check that fails the suite or the server whoever acts and on whichever machine.
 _Avoid_: Gate, guard, enforcement hook
