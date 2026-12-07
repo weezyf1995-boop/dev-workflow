@@ -91,7 +91,7 @@ One fix: make the context guard's error path print a `systemMessage` the way the
 | SubagentStop | `touched`, only when the subagent's checkout has changes against its base, so reviewers and Explore agents pass untouched | exit 2: the builder can't finish until it is green |
 | Stop | `full`, only when `main` holds commits whose tree is not yet recorded green in `~/.claude/state` (ruling 7) | exit 2: the session can't end with an unproven landing |
 
-Each blocking event gives up after two blocks for the same agent (it respects `stop_hook_active` and keeps a counter in `~/.claude/state`), then lets the stop through with a `systemMessage` naming the failure, so a test that can't pass doesn't loop forever. The coordinator counts that message as one failed build under the fallback rule (workflow line 97, ruling 8). The coordinator still runs the full suite on the landing commit: the hook backs the instruction, it doesn't replace it.
+Each blocking event gives up after two blocks for the same agent (the block cap: a counter in `~/.claude/state`, held whether or not `stop_hook_active` is set; see the 2026-12-08 comment on #24), then lets the stop through with a `systemMessage` naming the failure, so a test that can't pass doesn't loop forever. The coordinator counts that message as one failed build under the fallback rule (workflow line 97, ruling 8). The coordinator still runs the full suite on the landing commit: the hook backs the instruction, it doesn't replace it.
 
 By CONTEXT.md this is a tripwire (local, bypassable). The mechanism is CI on `main` (gap 3). Add "suite tripwire" to CONTEXT.md through /domain-modeling.
 
