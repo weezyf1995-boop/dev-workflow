@@ -40,6 +40,7 @@ expect_stderr_has() { grep -qF -- "$1" "$T/err" || fail "stderr lacks '$1': $(ca
 expect_stderr_empty() { [ ! -s "$T/err" ] || fail "stderr not empty: $(cat "$T/err")"; }
 
 # The limit comes from relay.sh's own source.
+# shellcheck disable=SC2016 # ${#prompt} is literal text to find in that source, not an expansion
 LIMIT=$(sed -n 's/.*\${#prompt} <= \([0-9][0-9]*\).*/\1/p' "$RELAY" | head -n 1)
 case "$LIMIT" in
   ''|*[!0-9]*) echo "could not read the prompt limit from scripts/relay.sh"; exit 1 ;;

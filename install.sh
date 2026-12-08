@@ -55,7 +55,7 @@ commit_for() { # $1 repo: its commit in the repo lockfile or, with --update, its
   else
     c=$(awk -v r="$1" '!/^#/ && $2 == r { print $3; exit }' "$REPO_LOCK")
   fi
-  if ! printf '%s\n' "$c" | grep -Eq '^[0-9a-f]{40}$'; then
+  if ! [[ "$c" =~ ^[0-9a-f]{40}$ ]]; then
     if [ "$UPDATE" = 1 ]; then echo "Could not read the upstream HEAD of github.com/$1." >&2
     else echo "$REPO_LOCK has no commit for $1. Run: bash install.sh --update" >&2; fi
     return 1

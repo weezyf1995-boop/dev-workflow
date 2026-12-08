@@ -19,7 +19,10 @@ if [ -z "${NPX_STUB_LOG:-}" ] || [ ! -d "$NPX_STUB_LOG" ]; then
   exit 97
 fi
 
-n=$(ls "$NPX_STUB_LOG" | wc -l)
+n=0
+for f in "$NPX_STUB_LOG"/call-*; do
+  [ -e "$f" ] && n=$((n + 1))
+done
 record="$NPX_STUB_LOG/$(printf 'call-%03d' $((n + 1)))"
 : > "$record"
 for arg in "$@"; do
