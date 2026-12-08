@@ -57,4 +57,10 @@ if [ "$broken" -ne 0 ]; then
   echo "$broken of $count files have syntax errors."
   exit 1
 fi
+# Nothing listed means git ls-files failed (not a repository) or found nothing:
+# either way no file was checked, so this is not a pass.
+if [ "$count" -eq 0 ]; then
+  echo "no files to check: git ls-files listed none (is this a git repository?)"
+  exit 1
+fi
 echo "$count files checked."

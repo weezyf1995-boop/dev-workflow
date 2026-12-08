@@ -160,6 +160,9 @@ echo "# my own notes" > "$C/CLAUDE.md"
 COPY="$WORK/repo"
 mkdir -p "$COPY"
 for p in install.sh install skills workflow scripts; do cp -R "$REPO_ROOT/$p" "$COPY/"; done
+# Untouched means unchanged by this run, not committed: after a real --update the
+# lockfile is rightly modified until the user commits it.
+cp "$REPO_LOCK" "$WORK/repo-lock-before"
 GIT_STUB_HEAD=$STUB_HEAD run_installer 3 "$COPY/install.sh" --update
 assert_calls 3 "$COPY/install/skills.lock" --exact-lock
 assert_tree 3
@@ -175,7 +178,7 @@ check "$r: ~/.claude/skills-lock/skills.lock matches the new lockfile" \
   cmp -s "$COPY/install/skills.lock" "$C/skills-lock/skills.lock"
 check "$r: the CLI's lockfile copy records the new commits" \
   grep -qF "\"ref\": \"$STUB_HEAD\"" "$C/skills-lock/skills-cli-lock.json"
-check "$r: the repo's own lockfile is untouched" git -C "$REPO_ROOT" diff --quiet -- install/skills.lock
+check "$r: the repo's own lockfile is untouched" cmp -s "$WORK/repo-lock-before" "$REPO_LOCK"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures installer assertion(s) failed."
