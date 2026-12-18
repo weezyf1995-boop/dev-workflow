@@ -45,3 +45,37 @@ _Avoid_: Failure, flake, drop
 **Show-me**:
 The compact artefact (a screen, a state or schema diagram, or a contract table) built from a published spec for the user to approve before tickets are cut, and the step that produces it.
 _Avoid_: Gate, mockup, visual check, design review
+
+### Enhancer
+
+**Enhancer**:
+The system that reads past sessions for agent mistakes and proposes changes to the workflow, its skills and its checks.
+_Avoid_: Optimiser, self-improver, upgrader
+
+**Pass**:
+One run of the Enhancer over the sessions since the last run.
+_Avoid_: Cycle, sweep, upgrade
+
+**Candidate**:
+A possible agent mistake the filter kept from a session: a hook block, a permission denial, or the user correcting an agent.
+_Avoid_: Event, hit, finding
+
+**Lesson**:
+A Candidate judged to be a real agent mistake that appears in two or more sessions, or once where it cost the user a ruling, a revert or an escaped bug.
+_Avoid_: Mistake, insight, learning
+
+**Harness fault**:
+A fault in the tooling around the agent, such as a hook timing out or a wrong classifier denial. It is reported to the user and never becomes a Lesson.
+_Avoid_: Infra error, tool bug
+
+**Proposal**:
+The change a Lesson asks for, with its evidence and the proof it must pass, waiting on the user's approval.
+_Avoid_: Suggestion, fix, patch
+
+**Scoreboard**:
+Three numbers per week: corrections and blocks per session, failed fix rounds per landed ticket, and tokens per landed ticket.
+_Avoid_: Metrics, dashboard, stats
+
+**Slip**:
+A Scoreboard number that got worse from one week to the next.
+_Avoid_: Regression, drop
