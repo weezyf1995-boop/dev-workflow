@@ -4,7 +4,13 @@ An entry: id, signature, description, scope, costly, passes_seen ([{"pass",
 "sessions"}], the distinct sessions it appeared in per Pass), covering_rule
 (the Judge's words for the existing rule that covers it), pass_issue, ticket,
 fix_rung, fix_commit, status and debt_reason (one of DEBT_REASONS, set when
-it became Debt; an entry saved before the field existed has none). A Pass
+it became Debt; an entry saved before the field existed has none). Three more
+carry a fix through the lifecycle: proposal_rung (the Rung of its latest
+Proposal, which becomes fix_rung when the commit lands), landed_at (the
+landing commit's time), after_fix (distinct sessions that began after
+landed_at) and fix_commits (every commit that landed a fix for it, so an old
+fix commit never lands a later Proposal); load gives an older entry None,
+None, 0 and []. A Pass
 reads each session once and does not count again a session an earlier Pass
 counted under the same signature (a Candidate it carried may come from one), so the per-Pass counts
 add up to distinct sessions across every Pass. A Pass whose occurrences all
@@ -16,14 +22,21 @@ signature; an entry is cross-repo once any occurrence is judged cross-repo, and
 a signature is a Lesson once it reaches LESSON_AT sessions or any occurrence
 is costly.
 
-Statuses moved between so far: seen (recorded, not yet a Lesson), open (a
-Lesson with no Proposal yet), proposed and debt. The rest of the lifecycle in
-docs/show-me/48-model.md comes in later tickets.
+Statuses, as docs/show-me/48-model.md draws them: seen (recorded, not yet a
+Lesson), open (a Lesson with no Proposal yet), proposed, approved (a ticket
+names it), rejected (its Pass issue closed with no ticket; final), landed (a
+commit naming it is on main), held (HELD_AFTER completed Passes since landing
+without DID_NOT_HOLD_AT new sessions), did not hold and debt.
 """
 import json
 import os
 
 SEEN, OPEN, PROPOSED, DEBT = "seen", "open", "proposed", "debt"
+APPROVED, REJECTED, LANDED, HELD = "approved", "rejected", "landed", "held"
+DID_NOT_HOLD = "did not hold"
+HELD_AFTER = 4       # completed Passes since landing that make a quiet fix held
+DID_NOT_HOLD_AT = 2  # sessions begun after the landing commit that make it not hold
+LATER_FIELDS = {"proposal_rung": None, "landed_at": None, "after_fix": 0, "fix_commits": []}
 CROSS_REPO = "cross-repo"
 LESSON_AT = 2  # distinct sessions that make a signature a Lesson
 # Why a Lesson is Debt, in fixed words.
@@ -50,6 +63,8 @@ class Ledger:
         for entry in lessons:
             if "passes" in entry and "passes_seen" not in entry:
                 entry["passes_seen"] = entry.pop("passes")
+            for field, default in LATER_FIELDS.items():
+                entry.setdefault(field, list(default) if isinstance(default, list) else default)
         return cls(lessons)
 
     def save(self, path):
@@ -72,6 +87,7 @@ class Ledger:
                      "covering_rule": None, "pass_issue": None, "ticket": None,
                      "fix_rung": None, "fix_commit": None, "status": SEEN,
                      "debt_reason": None}
+            entry.update(LATER_FIELDS, fix_commits=[])
             self.lessons.append(entry)
         if scope == CROSS_REPO:
             entry["scope"] = CROSS_REPO
@@ -86,9 +102,12 @@ class Ledger:
         entry["status"] = DEBT
         entry["debt_reason"] = reason
 
+    def with_status(self, *statuses):
+        return [e for e in self.lessons if e["status"] in statuses]
+
     def to_draft(self):
-        """Cross-repo Lessons with no Proposal yet."""
-        return [e for e in self.lessons if e["status"] == OPEN and e["scope"] == CROSS_REPO]
+        """Cross-repo Lessons with no Proposal yet, or whose fix did not hold."""
+        return [e for e in self.with_status(OPEN, DID_NOT_HOLD) if e["scope"] == CROSS_REPO]
 
 
 def write_json(path, data):

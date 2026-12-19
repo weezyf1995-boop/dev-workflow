@@ -21,12 +21,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 
+from enhancer import commits  # noqa: E402
 from enhancer import judge as judges  # noqa: E402
 from enhancer import ledger as ledgers  # noqa: E402
 from enhancer import passes  # noqa: E402
 from enhancer import rules as repo_rules  # noqa: E402
 from enhancer import sessions  # noqa: E402
 from enhancer import trust  # noqa: E402
+from enhancer.tracker import Ruling  # noqa: E402
 
 NOW = datetime.datetime(2026, 3, 9, 12, 0, tzinfo=datetime.timezone.utc)
 WAIT_BLOCK = ("<tool_use_error>Blocked: sleep 45 followed by: cat build.log. To wait for a "
@@ -195,15 +197,51 @@ class ScriptedJudge:
 
 
 class StandInTracker:
-    def __init__(self, fail=False):
+    """Records posts. Rulings are {issue: Ruling}; an issue not in them is
+    open with no tickets."""
+
+    def __init__(self, fail=False, rulings=None, fail_rulings=False):
         self.posts = []
         self.fail = fail
+        self.ruling_answers = rulings or {}
+        self.fail_rulings = fail_rulings
+        self.asked = []
+
+    def rulings(self, issue):
+        self.asked.append(issue)
+        if self.fail_rulings:
+            raise passes.TrackerError("scripted rulings failure")
+        return self.ruling_answers.get(issue, Ruling(False, {}))
+
+    @staticmethod
+    def short_ref(ref):
+        return ref.upper()
 
     def post(self, title, body):
         if self.fail:
             raise passes.TrackerError("scripted post failure")
         self.posts.append((title, body))
         return "issue-%d" % len(self.posts)
+
+
+class StandInHistory:
+    """Commits carrying fixed lines, in order; names are the private
+    repository names the privacy check must refuse."""
+
+    def __init__(self, found=(), names=(), fail=False):
+        self.found = list(found)
+        self.private = list(names)
+        self.fail = fail
+        self.since = []
+
+    def fixed_line_commits(self, since):
+        self.since.append(since)
+        if self.fail:
+            raise commits.CommitHistoryError("repository 1 on the list could not be read")
+        return [c for c in self.found if since is None or c.at > since]
+
+    def names(self):
+        return self.private
 
 
 class PassTestCase(unittest.TestCase):
@@ -224,11 +262,12 @@ class PassTestCase(unittest.TestCase):
                 f.write(json.dumps(record) + "\n")
         return path
 
-    def run_pass(self, judge=None, tracker=None, now=NOW):
+    def run_pass(self, judge=None, tracker=None, now=NOW, history=None):
         self.judge = judge or ScriptedJudge()
         self.tracker = tracker or StandInTracker()
+        self.history = history or getattr(self, "history", None) or StandInHistory()
         return passes.run_pass([sessions.VpsSessions(self.transcripts)], self.judge,
-                               self.tracker, self.store, now, repo=self.repo)
+                               self.tracker, self.history, self.store, now, repo=self.repo)
 
     def ledger(self):
         path = os.path.join(self.store, "ledger.json")
@@ -784,7 +823,8 @@ class LessonsAcrossPassesTests(PassTestCase):
         self.assertEqual(len(lessons), 2)
         fields = {"id", "signature", "description", "scope", "costly", "passes_seen",
                   "covering_rule", "pass_issue", "ticket", "fix_rung", "fix_commit", "status",
-                  "debt_reason"}
+                  "debt_reason", "proposal_rung", "landed_at", "after_fix",
+                  "fix_commits"}
         for entry in lessons:
             self.assertEqual(set(entry), fields)
         for excerpt in ("make all", "build.log", "release notes", "changelog", "alpha",
@@ -999,6 +1039,256 @@ class ProposalTests(PassTestCase):
                                                                 "p.", "")))
         self.assertEqual(len(self.judge.drafts), 1)
         self.assertNotIn("Workflow file:", self.tracker.posts[0][1])
+
+
+def minute_of(when):
+    """The `start` minute that puts an invented session at that time."""
+    return int((when - (NOW - datetime.timedelta(days=2))).total_seconds() // 60)
+
+
+DAY = datetime.timedelta(days=1)
+NOTE_DRAFT = judges.Proposal("note", "Say in the waiting bullet to poll.",
+                             "A routing eval case that waits on a build.", "", 0)
+TEST_DRAFT = judges.Proposal("eval case or test", "Add an eval case that waits on a build.",
+                             "The case itself.", "", 0)
+CHECK_DRAFT = judges.Proposal("check or lint rule", "Add a check that flags a shell wait.",
+                              "The check's own test.", "", 0)
+
+
+def landing(at, lesson="L-0001", sha="c0ffee12345678900000000000000000000000ab"):
+    return commits.Commit(sha, at, {"Lesson": lesson, "Fix-rounds": "0"})
+
+
+class LifecycleTests(PassTestCase):
+    """Rulings and whether a fix held. Pass 1 (at NOW) proposes L-0001 in
+    issue-1; each later Pass runs a week after the one before."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=30))
+
+    def first_pass(self, draft=NOTE_DRAFT):
+        self.run_pass(judge=ScriptedJudge(draft=draft))
+        self.assertEqual(self.ledger()["lessons"][0]["status"], "proposed")
+
+    def week(self, n):
+        return NOW + n * 7 * DAY
+
+    def later_pass(self, n, rulings=None, found=(), draft=CHECK_DRAFT, judge=None):
+        self.history = StandInHistory(found)
+        self.run_pass(judge=judge or ScriptedJudge(draft=draft),
+                      tracker=StandInTracker(rulings=rulings), now=self.week(n))
+        [(_, body)] = self.tracker.posts
+        return body, self.ledger()["lessons"][0]
+
+    def recur(self, *when):
+        for i, at in enumerate(when):
+            self.write_session(blocked_session(cwd="/srv/work/r%d" % i, start=minute_of(at)))
+
+    section = ProposalTests.section
+
+    def land(self, draft=NOTE_DRAFT):
+        """Pass 1 proposes; pass 2 reads the ticket and the landing commit,
+        made a day after pass 1."""
+        self.first_pass(draft)
+        ticket = {"issue-1": Ruling(False, {"L-0001": "ticket-7"})}
+        return self.later_pass(1, rulings=ticket, found=[landing(NOW + DAY)])
+
+    def test_a_ticket_naming_the_lesson_makes_it_approved_and_it_waits_to_land(self):
+        self.first_pass()
+        body, entry = self.later_pass(1, rulings={"issue-1": Ruling(False, {"L-0001": "t-9"})})
+
+        self.assertEqual(self.tracker.asked, ["issue-1"])
+        self.assertEqual((entry["status"], entry["ticket"]), ("approved", "t-9"))
+        self.assertIn("- L-0001: Slept in the shell and then polled, which a hook blocks. (T-9)",
+                      self.section(body, "Proposals approved and waiting to land"))
+        self.assertIn("None.", self.section(body, "Proposals waiting on a ruling"))
+        self.assertEqual(self.judge.drafts, [])
+
+    def test_a_closed_issue_with_no_ticket_rejects_it_for_good(self):
+        self.first_pass()
+        _, entry = self.later_pass(1, rulings={"issue-1": Ruling(True, {"L-0009": "t-1"})})
+        self.assertEqual(entry["status"], "rejected")
+
+        self.recur(self.week(1) + DAY, self.week(1) + 2 * DAY)
+        body, entry = self.later_pass(2)
+        self.assertEqual(entry["status"], "rejected")
+        self.assertEqual((self.judge.matched, self.judge.drafts), ([], []))
+        self.assertEqual(self.tracker.asked, [])
+        self.assertIn("## New Proposals\n\nNone this Pass.", body)
+        self.assertNotIn("L-0001", body)
+
+    def test_a_proposal_in_an_open_issue_stays_proposed_and_waits(self):
+        self.first_pass()
+        self.recur(NOW + DAY, NOW + 2 * DAY)
+        body, entry = self.later_pass(1)
+
+        self.assertEqual((entry["status"], entry["pass_issue"]), ("proposed", "issue-1"))
+        self.assertEqual(self.judge.drafts, [])
+        self.assertIn("- L-0001: Slept in the shell and then polled, which a hook blocks. (ISSUE-1)",
+                      self.section(body, "Proposals waiting on a ruling"))
+        self.assertNotIn("L-0001", self.section(body, "New Proposals"))
+
+    def test_the_sections_come_in_the_spec_order(self):
+        self.first_pass()
+        body, _ = self.later_pass(1)
+        order = ["New Proposals", "Proposals waiting on a ruling",
+                 "Proposals approved and waiting to land", "Fixes that did not hold",
+                 "Harness faults", "Project-specific Lessons", "Debt", "Coverage"]
+        self.assertEqual([body.index("## %s\n" % h) for h in order],
+                         sorted(body.index("## %s\n" % h) for h in order))
+
+    def test_a_commit_carrying_the_lesson_line_lands_it_with_rung_and_commit(self):
+        body, entry = self.land()
+
+        self.assertEqual(self.history.since, [None])
+        self.assertEqual((entry["status"], entry["fix_rung"], entry["fix_commit"],
+                          entry["landed_at"]),
+                         ("landed", "note", landing(NOW).sha, (NOW + DAY).isoformat()))
+        self.assertIn("None.", self.section(body, "Proposals approved and waiting to land"))
+
+    def test_a_fix_commit_dated_before_the_last_pass_still_lands(self):
+        # A fast-forward landing keeps the build's committer date.
+        self.first_pass()
+        ticket = {"issue-1": Ruling(False, {"L-0001": "ticket-7"})}
+        _, entry = self.later_pass(1, rulings=ticket, found=[landing(NOW - DAY)])
+        self.assertEqual((entry["status"], entry["landed_at"]),
+                         ("landed", (NOW - DAY).isoformat()))
+
+    def test_a_commit_for_a_lesson_with_no_ticket_does_not_land_it(self):
+        self.first_pass()
+        _, entry = self.later_pass(1, found=[landing(NOW + DAY)])
+        self.assertEqual((entry["status"], entry["fix_commit"]), ("proposed", None))
+
+    def test_four_quiet_passes_since_landing_make_it_held(self):
+        self.land()
+        self.recur(self.week(1) + DAY)  # one session after landing is not enough
+        for n in (2, 3):
+            _, entry = self.later_pass(n)
+            self.assertEqual(entry["status"], "landed")
+        _, entry = self.later_pass(4)
+        self.assertEqual((entry["status"], entry["after_fix"]), ("held", 1))
+        self.assertEqual(self.judge.drafts, [])
+
+    def test_two_sessions_after_landing_make_it_not_hold_and_it_is_proposed_higher(self):
+        self.first_pass()
+        ticket = {"issue-1": Ruling(False, {"L-0001": "ticket-7"})}
+        # One session began before the landing commit, two after it.
+        self.recur(NOW + DAY / 2, NOW + 2 * DAY, NOW + 3 * DAY)
+        body, entry = self.later_pass(1, rulings=ticket, found=[landing(NOW + DAY)],
+                                      draft=TEST_DRAFT)
+
+        self.assertEqual([(d[0], d[2]) for d in self.judge.drafts], [("L-0001", "note")])
+        self.assertEqual((entry["status"], entry["proposal_rung"], entry["after_fix"],
+                          entry["pass_issue"], entry["ticket"]),
+                         ("proposed", "eval case or test", 2, "issue-1", None))
+        new = self.section(body, "New Proposals")
+        self.assertIn("- Rung: eval case or test", new)
+        self.assertIn("- Proposed again: its note fix in commit c0ffee123456 did not hold.", new)
+        self.assertIn("- L-0001: Slept in the shell", self.section(body, "Fixes that did not hold"))
+
+        # Approved again, the old fix commit does not land it; only a new one does.
+        ticket = {"issue-1": Ruling(False, {"L-0001": "ticket-8"})}
+        _, entry = self.later_pass(2, rulings=ticket, found=[landing(NOW + DAY)])
+        self.assertEqual(entry["status"], "approved")
+        _, entry = self.later_pass(3, found=[landing(NOW + DAY),
+                                             landing(self.week(2) + DAY, sha="d" * 40)])
+        self.assertEqual((entry["status"], entry["fix_rung"], entry["fix_commit"],
+                          entry["after_fix"], entry["fix_commits"]),
+                         ("landed", "eval case or test", "d" * 40, 0,
+                          [landing(NOW).sha, "d" * 40]))
+
+    def test_a_held_fix_that_recurs_does_not_hold(self):
+        self.land()
+        for n in (2, 3, 4):
+            _, entry = self.later_pass(n)
+        self.assertEqual(entry["status"], "held")
+        self.recur(self.week(4) + DAY, self.week(4) + 2 * DAY)
+        body, entry = self.later_pass(5, draft=TEST_DRAFT)
+        self.assertEqual((entry["status"], entry["proposal_rung"]),
+                         ("proposed", "eval case or test"))
+
+    def test_a_fix_that_was_already_a_check_gets_no_proposal_and_is_listed(self):
+        self.land(draft=CHECK_DRAFT)
+        self.recur(self.week(1) + DAY, self.week(1) + 2 * DAY)
+        body, entry = self.later_pass(2)
+
+        self.assertEqual((self.judge.matched, self.judge.drafts), ([], []))
+        self.assertEqual((entry["status"], entry["debt_reason"]), ("did not hold", None))
+        self.assertIn("## New Proposals\n\nNone this Pass.", body)
+        listed = self.section(body, "Fixes that did not hold")
+        self.assertIn("- L-0001: Slept in the shell", listed)
+        self.assertIn("Its fix was already a check or lint rule, so no Rung is higher and "
+                      "there is no Proposal; rule on it.", listed)
+        self.assertIn("None.", self.section(body, "Debt"))
+
+        # It stays did not hold, listed, in later Passes, and is never drafted.
+        body, entry = self.later_pass(3)
+        self.assertEqual(entry["status"], "did not hold")
+        self.assertEqual(self.judge.drafts, [])
+        self.assertIn("L-0001", self.section(body, "Fixes that did not hold"))
+
+    def test_a_did_not_hold_lesson_covered_by_a_check_stays_did_not_hold(self):
+        self.land()
+        self.recur(self.week(1) + DAY, self.week(1) + 2 * DAY)
+        covering = judges.Covering("the shell-wait check", "check or lint rule")
+        body, entry = self.later_pass(2, judge=ScriptedJudge(covering=covering))
+        self.assertEqual((entry["status"], entry["debt_reason"]), ("did not hold", None))
+        self.assertIn("its note fix in commit c0ffee123456: 2. The rule that covers it is "
+                      "already a check or lint rule, so no Rung is higher",
+                      self.section(body, "Fixes that did not hold"))
+        self.assertEqual(self.judge.drafts, [])
+
+    def test_a_did_not_hold_lesson_with_no_proof_becomes_debt(self):
+        self.land()
+        self.recur(self.week(1) + DAY, self.week(1) + 2 * DAY)
+        _, entry = self.later_pass(2, draft=None)
+        self.assertEqual((entry["status"], entry["debt_reason"]), ("debt", ledgers.NO_PROOF))
+
+    def saved(self):
+        found = {}
+        for name in ("ledger.json", "passes.json"):
+            with open(os.path.join(self.store, name), "rb") as f:
+                found[name] = f.read()
+        return found
+
+    def assert_fails_cleanly(self, reason, **kwargs):
+        before = self.saved()
+        tracker = StandInTracker(**kwargs.pop("tracker", {}))
+        with self.assertRaises(passes.PassFailed) as caught:
+            self.run_pass(tracker=tracker, now=self.week(1), **kwargs)
+        self.assertIn(reason, str(caught.exception))
+        self.assertEqual(len(str(caught.exception).splitlines()), 1)
+        self.assertEqual(tracker.posts, [])
+        self.assertEqual(before, self.saved())
+
+    def test_a_failed_read_of_rulings_fails_the_pass(self):
+        self.first_pass()
+        self.assert_fails_cleanly("rulings could not be read",
+                                  tracker={"fail_rulings": True})
+
+    def test_an_unreadable_repository_fails_the_pass(self):
+        self.first_pass()
+        self.assert_fails_cleanly("Commit history could not be read",
+                                  history=StandInHistory(fail=True))
+
+    def test_a_private_repository_name_never_passes_the_privacy_check(self):
+        for name in ("acme-ledger", "Client.Portal", "zz top"):
+            with self.subTest(name=name):
+                shutil.rmtree(self.store)
+                trust_the_judge(self.store)
+
+                class Naming(ScriptedJudge):
+                    def judge(self, candidate, known):
+                        v = super().judge(candidate, known)
+                        return v._replace(description="Waited in %s's shell." % name.upper())
+
+                with self.assertRaises(passes.PassFailed) as caught:
+                    self.run_pass(judge=Naming(), history=StandInHistory(names=[name]))
+                self.assertIn("names a project folder", str(caught.exception))
+                self.assertNotIn(name.lower(), str(caught.exception).lower())
+                self.assertEqual(self.tracker.posts, [])
 
 
 class TrustGateTests(PassTestCase):

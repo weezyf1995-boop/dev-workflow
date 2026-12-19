@@ -4,7 +4,8 @@ The VPS Session source's contract from raw transcript records to normalised
 turns; the privacy check's boundaries; the real Judge's prompts, reply parsing
 and CLI route, with a stand-in `claude` on PATH so no model is called; the
 rules read from the repository and checks/27-size-budget.sh, run on a small
-root; and the command line, including a dry run that writes the issue to a
+root; the Tracker's rulings through a stand-in `gh`; the Commit history over
+invented local repositories; and the command line, including a dry run that writes the issue to a
 file.
 
 Every session, command and message here is invented.
@@ -26,11 +27,13 @@ sys.path.insert(0, REPO)
 sys.path.insert(0, HERE)
 
 from enhancer import candidates  # noqa: E402
+from enhancer import commits  # noqa: E402
 from enhancer import judge as judges  # noqa: E402
 from enhancer import privacy  # noqa: E402
 from enhancer import rules as repo_rules  # noqa: E402
 from enhancer import run as cli  # noqa: E402
 from enhancer import sessions  # noqa: E402
+from enhancer import tracker as trackers  # noqa: E402
 from test_enhancer_pass import (NOW, WAIT_BLOCK, WORKFLOW_TEXT, blocked_session,  # noqa: E402
                                 denial, invented_repo, subagent_records, trust_the_judge)
 
@@ -64,9 +67,23 @@ class TempTestCase(unittest.TestCase):
             f.write("".join(json.dumps(r) + "\n" for r in records))
         return path
 
+    def fake_gh(self, state="OPEN"):
+        bin_dir = os.path.join(self.root, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        path = os.path.join(bin_dir, "gh")
+        with open(path, "w") as f:
+            f.write(FAKE_GH)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        self.log = os.path.join(self.root, "gh.log")
+        env = {"PATH": bin_dir + os.pathsep + os.environ["PATH"], "FAKE_GH_LOG": self.log,
+               "FAKE_GH_STATE": state}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def fake_claude(self):
         bin_dir = os.path.join(self.root, "bin")
-        os.makedirs(bin_dir)
+        os.makedirs(bin_dir, exist_ok=True)
         path = os.path.join(bin_dir, "claude")
         with open(path, "w") as f:
             f.write(FAKE_CLAUDE)
@@ -404,6 +421,177 @@ class SizeBudgetCheckTests(TempTestCase):
                 self.assertNotEqual(self.run_check(10, budget).returncode, 0)
 
 
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"], "a") as f:
+    f.write(json.dumps(args) + "\n")
+if args[:2] == ["issue", "view"]:
+    print(json.dumps({"state": os.environ.get("FAKE_GH_STATE", "OPEN"),
+                      "createdAt": "2026-03-09T12:00:00Z",
+                      "url": "https://github.com/acme/tool/issues/5"}))
+elif args[:2] == ["issue", "create"]:
+    print("https://github.com/acme/tool/issues/9")
+elif args[:2] == ["issue", "list"]:
+    print(json.dumps([
+        {"number": 4, "title": "Older idea L-0002", "body": "", "createdAt": "2026-03-01T00:00:00Z",
+         "url": "https://github.com/acme/tool/issues/4"},
+        {"number": 5, "title": "Enhancer Pass 2026-03-09", "body": "L-0001 L-0003",
+         "createdAt": "2026-03-09T12:00:00Z", "url": "https://github.com/acme/tool/issues/5"},
+        {"number": 6, "title": "Poll, never sleep", "body": "Lands L-0001.",
+         "createdAt": "2026-03-10T09:00:00Z", "url": "https://github.com/acme/tool/issues/6"},
+        {"number": 7, "title": "Enhancer Pass 2026-03-16", "body": "waiting: L-0003",
+         "createdAt": "2026-03-16T12:00:00Z", "url": "https://github.com/acme/tool/issues/7"},
+        {"number": 8, "title": "Again", "body": "Also L-0001; not XL-0004 or L-0005x",
+         "createdAt": "2026-03-17T09:00:00Z", "url": "https://github.com/acme/tool/issues/8"}]))
+else:
+    sys.exit(3)
+'''
+
+
+class TrackerRulingsTests(TempTestCase):
+    def test_a_dry_run_file_reference_is_open_with_no_tickets_and_calls_no_gh(self):
+        self.fake_gh()
+        self.assertEqual(trackers.GitHubTracker().rulings("file:/tmp/issue.md"),
+                         trackers.Ruling(False, {}))
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_a_list_that_hits_the_limit_fails_rather_than_miss_a_ticket(self):
+        self.fake_gh()
+        with mock.patch.object(trackers, "ISSUE_LIMIT", 5):
+            with self.assertRaises(trackers.TrackerError):
+                trackers.GitHubTracker().rulings("https://github.com/acme/tool/issues/5")
+
+    def test_issues_are_cited_by_number_and_files_not_at_all(self):
+        self.assertEqual(trackers.GitHubTracker.short_ref(
+            "https://github.com/acme/tool/issues/61"), "#61")
+        self.assertEqual(trackers.FileTracker("x").short_ref("file:/tmp/issue.md"), "")
+
+    def calls(self):
+        with open(self.log) as f:
+            return [json.loads(line) for line in f]
+
+    def test_tickets_are_later_issues_naming_a_lesson_id_but_not_pass_issues(self):
+        self.fake_gh()
+        ruling = trackers.GitHubTracker().rulings("https://github.com/acme/tool/issues/5")
+        self.assertEqual(ruling, trackers.Ruling(False, {
+            "L-0001": "https://github.com/acme/tool/issues/6"}))
+        calls = self.calls()
+        self.assertEqual([c[:2] for c in calls], [["issue", "view"], ["issue", "list"]])
+        for call in calls:
+            self.assertEqual(call[-2:], ["--repo", "acme/tool"])
+
+    def test_a_closed_issue_reads_closed(self):
+        self.fake_gh(state="CLOSED")
+        self.assertTrue(trackers.GitHubTracker().rulings(
+            "https://github.com/acme/tool/issues/5").closed)
+
+    def test_a_failed_gh_call_is_a_tracker_error(self):
+        self.fake_gh()
+        with mock.patch.dict(os.environ, {"PATH": os.path.join(self.root, "bin")}):
+            os.remove(os.path.join(self.root, "bin", "gh"))
+            with self.assertRaises(trackers.TrackerError):
+                trackers.GitHubTracker().rulings("https://github.com/acme/tool/issues/5")
+
+    def test_the_dry_run_reads_real_rulings_and_none_for_its_own_files(self):
+        class Reader:
+            def rulings(self, issue):
+                return trackers.Ruling(True, {"L-0001": issue})
+        tracker = trackers.FileTracker(os.path.join(self.root, "issue.md"), reader=Reader())
+        self.assertEqual(tracker.rulings("file:/tmp/x.md"), trackers.Ruling(False, {}))
+        self.assertEqual(tracker.rulings("https://github.com/acme/tool/issues/5").tickets,
+                         {"L-0001": "https://github.com/acme/tool/issues/5"})
+
+
+class GitHistoryTests(TempTestCase):
+    """Invented local repositories, read through git."""
+
+    def git(self, repo, *args, when="2026-03-10T09:00:00+00:00"):
+        env = dict(os.environ, GIT_AUTHOR_NAME="Tester", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="Tester", GIT_COMMITTER_EMAIL="t@example.invalid",
+                   GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when, GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", "-C", repo] + list(args), env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def make_repo(self, name, branch="main", remote=None):
+        repo = os.path.join(self.root, name)
+        os.makedirs(repo)
+        self.git(repo, "init", "-q", "-b", branch)
+        if remote:
+            self.git(repo, "remote", "add", "origin", remote)
+        return repo
+
+    def commit(self, repo, message, when):
+        self.git(repo, "commit", "-q", "--allow-empty", "-m", message, when=when)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def write_list(self, store, lines):
+        os.makedirs(store, exist_ok=True)
+        with open(os.path.join(store, commits.LIST_FILE), "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def test_commits_on_main_with_fixed_lines_since_a_time(self):
+        repo = self.make_repo("tool-one")
+        self.commit(repo, "Old fix\n\nLesson: L-0001", "2026-03-01T09:00:00+00:00")
+        sha = self.commit(repo, "Poll instead\n\nFix-rounds: 1\nTicket-tokens: 5000\n"
+                          "Lesson: L-0002\n", "2026-03-10T09:00:00+00:00")
+        self.commit(repo, "Plain commit", "2026-03-11T09:00:00+00:00")
+        self.git(repo, "checkout", "-q", "-b", "side")
+        self.commit(repo, "Side\n\nLesson: L-0003", "2026-03-12T09:00:00+00:00")
+        other = self.make_repo("tool-two", branch="master")
+        self.commit(other, "Mention Lesson: L-0004 inline", "2026-03-10T10:00:00+00:00")
+
+        found = commits.GitHistory([repo, other]).fixed_line_commits(NOW)
+        self.assertEqual(found, [commits.Commit(
+            sha, datetime.datetime(2026, 3, 10, 9, tzinfo=datetime.timezone.utc),
+            {"Fix-rounds": "1", "Ticket-tokens": "5000", "Lesson": "L-0002"})])
+        self.assertEqual(len(commits.GitHistory([repo]).fixed_line_commits(None)), 2)
+
+    def test_a_message_holding_control_characters_parses(self):
+        repo = self.make_repo("tool-one")
+        self.commit(repo, "Odd \x1e\x1f bytes\n\nLesson: L-0001", "2026-03-10T09:00:00+00:00")
+        [found] = commits.GitHistory([repo]).fixed_line_commits(None)
+        self.assertEqual(found.lines, {"Lesson": "L-0001"})
+
+    def test_an_unreadable_repository_fails_without_naming_it(self):
+        good = self.make_repo("tool-one")
+        self.commit(good, "x", "2026-03-10T09:00:00+00:00")
+        empty = self.make_repo("secret-client-work")
+        for bad in (os.path.join(self.root, "secret-client-gone"), empty, self.root):
+            with self.subTest(bad=os.path.basename(bad)):
+                history = commits.GitHistory([good, bad], private=[good, bad])
+                with self.assertRaises(commits.CommitHistoryError) as caught:
+                    history.fixed_line_commits(NOW)
+                self.assertIn("repository 2 on the list", str(caught.exception))
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertNotIn(self.root, str(caught.exception))
+
+    def test_the_list_lives_in_the_store_and_this_repository_is_always_read(self):
+        repo = self.make_repo("acme-ledger", remote="git@example.invalid:acme/Client-Portal.git")
+        store = os.path.join(self.root, "store")
+        self.write_list(store, ["# private repositories", "", repo])
+        history = commits.GitHistory.from_store(store, REPO)
+        self.assertEqual(history.repos, [repo, REPO])
+        self.assertEqual(history.names(), ["Client-Portal", "acme-ledger"])
+        self.assertEqual(commits.GitHistory.from_store(self.root, REPO).repos, [REPO])
+        self.assertEqual(commits.GitHistory.from_store(self.root, REPO).names(), [])
+
+    def test_a_relative_path_on_the_list_fails(self):
+        store = os.path.join(self.root, "store")
+        self.write_list(store, ["work/tool"])
+        with self.assertRaises(commits.CommitHistoryError):
+            commits.GitHistory.from_store(store, REPO)
+
+    def test_names_from_the_list_are_refused_by_the_privacy_check(self):
+        repo = self.make_repo("zeta.Works", remote="https://example.invalid/o/omega_app")
+        names = commits.GitHistory([repo], private=[repo]).names()
+        for text in ("Fixed in ZETA.works today.", "see omega_app", "(Omega_App)"):
+            with self.subTest(text=text):
+                self.assertTrue(privacy.refusals(text, [], names))
+        self.assertEqual(privacy.refusals("zeta works and omega apps", [], names), [])
+
+
 class CommandLineTests(TempTestCase):
     def test_no_store_is_a_usage_error(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -439,6 +627,39 @@ class CommandLineTests(TempTestCase):
                 "--dry-run", out]
         self.assertEqual(self.quiet_main(argv, now=NOW), 1)
         self.assertFalse(os.path.exists(out))
+
+    def test_a_real_pass_after_a_dry_run_still_reads_rulings(self):
+        self.fake_claude()
+        self.fake_gh()
+        transcripts = os.path.join(self.root, "projects")
+        for name, cwd in (("a.jsonl", "/srv/work/alpha"), ("b.jsonl", "/srv/work/beta")):
+            self.write_transcript(blocked_session(cwd=cwd), name)
+        store = os.path.join(self.root, "store")
+        trust_the_judge(store)
+        argv = ["--store", store, "--transcripts", transcripts]
+        out = os.path.join(self.root, "issue.md")
+        self.assertEqual(self.quiet_main(argv + ["--dry-run", out], now=NOW), 0)
+        self.assertEqual(self.quiet_main(argv, now=NOW + datetime.timedelta(days=7)), 0)
+        with open(self.log) as f:
+            calls = [json.loads(line) for line in f]
+        self.assertEqual([c[:2] for c in calls], [["issue", "create"]])
+        with open(os.path.join(store, "ledger.json")) as f:
+            [entry] = json.load(f)["lessons"]
+        self.assertEqual((entry["status"], entry["pass_issue"]), ("proposed", "file:" + out))
+
+    def test_an_unreadable_repository_on_the_list_exits_one_and_writes_no_issue(self):
+        self.fake_claude()
+        transcripts = os.path.join(self.root, "projects")
+        self.write_transcript(blocked_session(), "a.jsonl")
+        store = os.path.join(self.root, "store")
+        trust_the_judge(store)
+        with open(os.path.join(store, commits.LIST_FILE), "w") as f:
+            f.write(os.path.join(self.root, "no-such-repo") + "\n")
+        out = os.path.join(self.root, "issue.md")
+        argv = ["--store", store, "--transcripts", transcripts, "--dry-run", out]
+        self.assertEqual(self.quiet_main(argv, now=NOW), 1)
+        self.assertFalse(os.path.exists(out))
+        self.assertFalse(os.path.exists(os.path.join(store, "ledger.json")))
 
     def quiet_main(self, argv, now=None):
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):

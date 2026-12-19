@@ -1,8 +1,8 @@
 """The Pass: one run of the Enhancer, the one deep module.
 
-run_pass(sources, judge, tracker, store, now, repo=REPO) is handed its
-collaborators (a list of Session sources, a Judge and a Tracker), a clock
-reading, the path of the private store and the repository whose rules it
+run_pass(sources, judge, tracker, history, store, now, repo=REPO) is handed
+its collaborators (a list of Session sources, a Judge, a Tracker and a Commit
+history), a clock reading, the path of the private store and the repository whose rules it
 reads (enhancer/rules.py), and runs the whole pipeline:
 
   confirm the trust gate (the Judge's result in the private store, made on
@@ -12,11 +12,17 @@ reads (enhancer/rules.py), and runs the whole pipeline:
   judge; judge at most JUDGE_CAP of them (writing Evidence for every one,
   judged or not, as it goes); record the real ones in the Lesson ledger
   under their signatures, counting each session once per signature across
-  Passes (a carried Candidate's session may already be counted); for each
-  cross-repo Lesson that has no Proposal, ask the Judge for the rule that
+  Passes (a carried Candidate's session may already be counted); read the
+  rulings on every earlier Pass issue that still has a Proposal (a ticket
+  naming the Lesson approves it, a closed issue with none rejects it); read
+  the commits on main that carry a Lesson line (an approved Lesson lands);
+  count the sessions that began after each landed fix (two make it did not
+  hold, HELD_AFTER quiet Passes make it held); for each cross-repo Lesson that
+  has no Proposal or whose fix did not hold, ask the Judge for the rule that
   already covers it and then for a Proposal (_draft_all says how a Lesson
   becomes Debt instead); write the issue; run
-  the privacy check; post; and only after a successful post,
+  the privacy check (which also refuses the names of the repositories on the
+  Commit history's private list); post; and only after a successful post,
   save the Lesson ledger and the Pass record.
 
 It returns a Report, or raises PassFailed with the reason. A failed Pass posts
@@ -74,12 +80,14 @@ class _Evidence:
     """This Pass's Evidence file: one line per Candidate, judged or not, with
     the working folder of its session (private, like the excerpts) so a later
     Pass that carries the Candidate can still keep that folder's name out of
-    its issue. Writing and reading the line format both live here."""
+    its issue, and its session's start, so a carried session can still count
+    against a landed fix. Writing and reading the line format both live here."""
 
-    def __init__(self, folder, pass_id, now, folders):
+    def __init__(self, folder, pass_id, now, folders, starts):
         self.path = os.path.join(folder, pass_id + ".jsonl")
         self.written_at = now.isoformat()
         self.folders = folders  # session ref -> working folder
+        self.starts = starts  # session ref -> start time, where known
         os.makedirs(folder, exist_ok=True)
 
     @staticmethod
@@ -91,7 +99,8 @@ class _Evidence:
     @staticmethod
     def not_judged(folder, pass_id):
         """(The Candidates a Pass did not judge, in its order, each with its
-        session's working folder; how many it did not judge but cannot be
+        session's working folder and start (None on a line from before
+        Evidence recorded it); how many it did not judge but cannot be
         carried). None when that Pass's Evidence is gone. A line from before
         Evidence recorded the folder cannot be carried, since its folder's
         name could not be kept out of the issue; it counts as lost."""
@@ -108,7 +117,7 @@ class _Evidence:
             found.append((filters.Candidate(
                 data["signal"], sessions.SessionRef(*data["session"]), data["position"],
                 data["grouping_key"], excerpt["before"], excerpt["event"], excerpt["after"]),
-                data["folder"]))
+                data["folder"], data.get("started")))
         return found, lost
 
     @staticmethod
@@ -136,8 +145,10 @@ class _Evidence:
             outcome = verdict._asdict()
         else:
             outcome = {"error": error} if error else {"not_judged": not_judged}
+        start = self.starts.get(candidate.session)
         line = {"written_at": self.written_at, "signal": candidate.signal,
                 "session": list(candidate.session), "folder": self.folders[candidate.session],
+                "started": start.isoformat() if start else None,
                 "position": candidate.position,
                 "grouping_key": candidate.grouping_key,
                 "excerpt": {"before": candidate.before, "event": candidate.event,
@@ -148,15 +159,18 @@ class _Evidence:
 
 
 def _carried(evidence_folder, record):
-    """(Candidates the last Pass did not judge, their sessions' folders, how
-    many of them were lost because the last Pass's Evidence is gone)."""
+    """(Candidates the last Pass did not judge, their sessions' folders, their
+    sessions' starts where known, how many of them were lost because the last
+    Pass's Evidence is gone)."""
     if not record:
-        return [], {}, 0
+        return [], {}, {}, 0
     found = _Evidence.not_judged(evidence_folder, record[-1]["id"])
     if found is None:
-        return [], {}, record[-1]["coverage"].get("not_judged", 0)
-    pairs, lost = found
-    return [c for c, _ in pairs], {c.session: folder for c, folder in pairs}, lost
+        return [], {}, {}, record[-1]["coverage"].get("not_judged", 0)
+    triples, lost = found
+    starts = {c.session: datetime.datetime.fromisoformat(started)
+              for c, _, started in triples if started}
+    return [c for c, _, _ in triples], {c.session: f for c, f, _ in triples}, starts, lost
 
 
 def _judge_order(carried, fresh):
@@ -230,22 +244,94 @@ def _draft(judge, entry, covering, need_removal=False):
     return proposal
 
 
+def _read_rulings(ledger, tracker):
+    """Each proposed Lesson whose Pass issue has a ticket naming it becomes
+    approved; one whose Pass issue is closed with no such ticket becomes
+    rejected. While its issue is open, a Proposal with no ticket stays
+    proposed. A failed read fails the Pass."""
+    by_issue = collections.defaultdict(list)
+    for entry in ledger.with_status(ledgers.PROPOSED):
+        if entry["pass_issue"]:
+            by_issue[entry["pass_issue"]].append(entry)
+    for issue, entries in sorted(by_issue.items()):
+        try:
+            ruling = tracker.rulings(issue)
+        except Exception as err:
+            raise PassFailed("the rulings could not be read: %s" % _one_line(err))
+        for entry in entries:
+            if entry["id"] in ruling.tickets:
+                entry["status"], entry["ticket"] = ledgers.APPROVED, ruling.tickets[entry["id"]]
+            elif ruling.closed:
+                entry["status"] = ledgers.REJECTED
+
+
+def _land(ledger, history):
+    """An approved Lesson named by a commit's Lesson line lands, recording
+    the Rung of its Proposal and the commit. A commit that landed an earlier
+    fix of the same Lesson (fix_commits) does not land it again. Every main
+    branch is read in full: a fast-forward landing keeps the committer date
+    of the build, which can fall before the last Pass. An unreadable
+    repository fails the Pass."""
+    try:
+        found = history.fixed_line_commits(None)
+    except Exception as err:
+        raise PassFailed("the Commit history could not be read: %s" % _one_line(err))
+    for commit in found:
+        entry = next((e for e in ledger.with_status(ledgers.APPROVED)
+                      if e["id"] == commit.lines.get("Lesson")
+                      and commit.sha not in e["fix_commits"]), None)
+        if entry is None:
+            continue
+        entry.update(status=ledgers.LANDED, fix_rung=entry["proposal_rung"],
+                     fix_commit=commit.sha, landed_at=commit.at.isoformat(), after_fix=0)
+        entry["fix_commits"].append(commit.sha)
+
+
+def _did_it_hold(ledger, new_sessions, starts, record):
+    """Count the new sessions of each landed or held Lesson that began after
+    its landing commit; DID_NOT_HOLD_AT of them make it did not hold. A landed
+    Lesson that stays under that for HELD_AFTER completed Passes since the
+    landing commit (this one included) is held. A session whose start is not
+    known is not counted. Returns the Lessons that did not hold this Pass."""
+    not_held = []
+    for entry in ledger.with_status(ledgers.LANDED, ledgers.HELD):
+        landed = datetime.datetime.fromisoformat(entry["landed_at"])
+        after = [s for s in new_sessions.get(entry["signature"], ())
+                 if s in starts and starts[s] > landed]
+        entry["after_fix"] += len(after)
+        if entry["after_fix"] >= ledgers.DID_NOT_HOLD_AT:
+            entry["status"] = ledgers.DID_NOT_HOLD
+            not_held.append(entry)
+            continue
+        passes_since = 1 + sum(datetime.datetime.fromisoformat(p["run_at"]) > landed
+                               for p in record)
+        if entry["status"] == ledgers.LANDED and passes_since >= ledgers.HELD_AFTER:
+            entry["status"] = ledgers.HELD
+    return not_held
+
+
 def _draft_all(ledger, judge, rules):
     """Ask the Judge which existing rule covers each Lesson to draft, then
-    for its Proposal. A Lesson becomes Debt, with its reason, when the rule
-    or earlier fix already sits on the top Rung, when no proof can be written,
-    or when a Proposal that takes the workflow file over its size budget
-    names no removal even when asked once more. A failed match or draft fails
-    the Pass."""
+    for its Proposal. A Lesson whose fix did not hold and already sits on the
+    top Rung, or whose covering rule does, gets no Proposal and stays did not
+    hold, for the user to rule on; it is not even matched when its fix is on
+    the top Rung. An open Lesson whose covering rule sits on the top Rung
+    becomes Debt, as does any Lesson when no proof can be written, or when a
+    Proposal that takes the workflow file over its size budget names no
+    removal even when asked once more. A failed match or draft fails the Pass."""
     drafted = []
     for entry in ledger.to_draft():
+        again = entry["status"] == ledgers.DID_NOT_HOLD
+        if again and entry["fix_rung"] == RUNGS[0]:
+            continue
         try:
             covering = judge.match(entry, rules)
         except Exception as err:
             raise PassFailed("the match for %s failed: %s" % (entry["id"], _one_line(err)))
         entry["covering_rule"] = covering.rule if covering else None
         if RUNGS[0] in (covering and covering.rung, entry["fix_rung"]):
-            ledger.make_debt(entry, ledgers.NO_HIGHER_RUNG)
+            if not again:
+                ledger.make_debt(entry, ledgers.NO_HIGHER_RUNG)
             continue
         proposal = _draft(judge, entry, covering)
         if proposal is not None and _over_budget(proposal, rules) and not proposal.removal:
@@ -256,12 +342,27 @@ def _draft_all(ledger, judge, rules):
         if proposal is None:
             ledger.make_debt(entry, ledgers.NO_PROOF)
             continue
-        entry["status"] = ledgers.PROPOSED
+        entry.update(status=ledgers.PROPOSED, proposal_rung=proposal.rung, ticket=None)
         drafted.append((entry, proposal, covering))
     return drafted
 
 
-def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules):
+def _fix(entry):
+    return "its %s fix in commit %s" % (entry["fix_rung"], (entry["fix_commit"] or "")[:12])
+
+
+def _no_higher(entry):
+    """Why a Lesson that did not hold gets no Proposal, in fixed words."""
+    if entry["fix_rung"] == RUNGS[0]:
+        return "Its fix was already a %s, so no Rung is higher" % RUNGS[0]
+    return "The rule that covers it is already a %s, so no Rung is higher" % RUNGS[0]
+
+
+def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held, cite):
+    def ref(r):
+        short = cite(r) if r else ""
+        return " (%s)" % short if short else ""
+
     lines = ["Enhancer Pass %s, run %s." % (pass_id, now.strftime("%Y-%m-%d %H:%M UTC")),
              "",
              "Rule on each Proposal through triage: an approved Proposal becomes its own "
@@ -276,6 +377,8 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules):
         if covering:
             lines.append("- Moves up from the %s that covers it now: %s"
                          % (covering.rung, covering.rule))
+        if entry["fix_commit"]:
+            lines.append("- Proposed again: %s did not hold." % _fix(entry))
         lines += ["- Change: %s" % proposal.change,
                   "- Proof: %s (%s)" % (proposal.proof, PROOF_FOR_RUNG[proposal.rung]),
                   "- Also: %s." % ROUTING_PROOF]
@@ -285,7 +388,26 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules):
         if proposal.removal:
             lines.append("- Removes: %s" % proposal.removal)
         lines.append("")
-    lines += ["## Harness faults", ""]
+    new = {e["id"] for e, _, _ in drafted}
+    waiting = [e for e in ledger.with_status(ledgers.PROPOSED) if e["id"] not in new]
+    lines += ["## Proposals waiting on a ruling", ""]
+    lines += ["- %s: %s%s" % (e["id"], e["description"], ref(e["pass_issue"]))
+              for e in waiting] or ["None."]
+    lines += ["", "## Proposals approved and waiting to land", ""]
+    lines += ["- %s: %s%s" % (e["id"], e["description"], ref(e["ticket"]))
+              for e in ledger.with_status(ledgers.APPROVED)] or ["None."]
+    lines += ["", "## Fixes that did not hold", ""]
+    for e in not_held:
+        if e["id"] in new:
+            lines.append("- %s: %s Sessions after %s: %d. Proposed again above."
+                         % (e["id"], e["description"], _fix(e), e["after_fix"]))
+    for e in ledger.with_status(ledgers.DID_NOT_HOLD):
+        lines.append("- %s: %s Sessions after %s: %d. %s and there is no Proposal; rule "
+                     "on it." % (e["id"], e["description"], _fix(e), e["after_fix"],
+                                 _no_higher(e)))
+    if lines[-1] == "":
+        lines.append("None.")
+    lines += ["", "## Harness faults", ""]
     lines += ["- %s: %d" % (key, n) for key, n in sorted(harness.items())] or ["None."]
     project = [e for e in ledger.lessons if e["scope"] != ledgers.CROSS_REPO
                and e["status"] != ledgers.SEEN]
@@ -314,7 +436,7 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules):
     return "Enhancer Pass %s" % now.strftime("%Y-%m-%d"), "\n".join(lines) + "\n"
 
 
-def run_pass(sources, judge, tracker, store, now, repo=REPO):
+def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     now = now.astimezone(datetime.timezone.utc)
     pass_id = now.strftime("P-%Y%m%dT%H%M%SZ")
     ledger_path, record_path, evidence_folder = _store_paths(store)
@@ -333,7 +455,7 @@ def run_pass(sources, judge, tracker, store, now, repo=REPO):
         raise PassFailed("the workflow's rules could not be read: %s" % err)
 
     try:
-        carried, folders, lost = _carried(evidence_folder, record)
+        carried, folders, starts, lost = _carried(evidence_folder, record)
         counted = _Evidence.counted(evidence_folder, folders, {p["id"] for p in record})
     except (OSError, ValueError, KeyError, TypeError) as err:
         raise PassFailed("the last Pass's Evidence could not be read: %s" % err)
@@ -342,15 +464,21 @@ def run_pass(sources, judge, tracker, store, now, repo=REPO):
     read_sessions = sorted((s for r in readings for s in r.sessions), key=lambda s: s.start)
     found = _judge_order(carried, filters.find_candidates(read_sessions))
     folders.update((s.ref, s.folder) for s in read_sessions)
+    starts.update((s.ref, s.start) for s in read_sessions)
 
     try:
-        evidence = _Evidence(evidence_folder, pass_id, now, folders)
+        evidence = _Evidence(evidence_folder, pass_id, now, folders, starts)
         findings, harness, not_judged = _judge_all(found, judge, ledger.known(), evidence)
     except OSError as err:
         raise PassFailed("Evidence could not be written: %s" % err)
+    new_sessions = {}
     for signature, f in findings.items():
-        new = [s for s in f["sessions"] if signature not in counted.get(s, ())]
+        new = new_sessions[signature] = [s for s in f["sessions"]
+                                         if signature not in counted.get(s, ())]
         ledger.record(pass_id, signature, f["description"], f["scope"], f["costly"], len(new))
+    _read_rulings(ledger, tracker)
+    _land(ledger, history)
+    not_held = _did_it_hold(ledger, new_sessions, starts, record)
     drafted = _draft_all(ledger, judge, rules)
 
     coverage = {"read": {r.kind: len(r.sessions) for r in readings},
@@ -359,11 +487,15 @@ def run_pass(sources, judge, tracker, store, now, repo=REPO):
                 "candidates": len(found), "not_judged": not_judged, "carried": len(carried),
                 "lost": lost,
                 "signals": dict(collections.Counter(c.signal for c in found))}
-    title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules)
+    title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held,
+                              tracker.short_ref)
 
     excerpts = [text for c in found for text in (c.before, c.event, c.after)]
     # Carried Candidates' folders too: their sessions were read by an earlier Pass.
-    names = privacy.folder_names(folders.values())
+    try:
+        names = sorted(set(privacy.folder_names(folders.values())) | set(history.names()))
+    except Exception as err:
+        raise PassFailed("the Commit history could not be read: %s" % _one_line(err))
     reasons = privacy.refusals(title + "\n" + body, excerpts, names)
     if reasons:
         raise PassFailed("the privacy check refused the issue: %s" % "; ".join(reasons))
