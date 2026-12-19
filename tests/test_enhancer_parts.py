@@ -344,6 +344,55 @@ class RealJudgeTests(TempTestCase):
         self.assertEqual(judge.count_rounds("Invented ticket"), 3)
         self.assertIn("Invented ticket", asked[0])
 
+    def test_a_short_or_differently_cased_rung_name_becomes_the_canonical_one(self):
+        for said, canonical in (("invariant", "changeable-software invariant"),
+                                ("  Changeable-Software Invariant ", "changeable-software invariant"),
+                                ("NOTE", "note"), ("Lint  Rule", "check or lint rule"),
+                                ("check", "check or lint rule"),
+                                ("eval case or test", "eval case or test")):
+            with self.subTest(said=said):
+                reply = json.dumps({"rung": said, "change": "c", "proof": "p", "removal": "",
+                                    "adds": 0})
+                self.assertEqual(judges.parse_proposal(reply).rung, canonical)
+                reply = json.dumps({"covered": True, "rule": "r", "rung": said})
+                self.assertEqual(judges.parse_match(reply).rung, canonical)
+
+    def test_an_unknown_or_partial_rung_still_fails(self):
+        for said in ("a wiki page", "rule", "test", "or test", "case or test", "or lint rule",
+                     "or", "case", "software", "", 3, None, "invariant note"):
+            with self.subTest(said=said), self.assertRaises(judges.JudgeError):
+                judges.parse_proposal(json.dumps({"rung": said, "change": "c", "proof": "p",
+                                                  "removal": "", "adds": 0}))
+
+    def test_draft_and_match_prompts_list_the_exact_rung_names_to_reply_verbatim(self):
+        rules = repo_rules.load(invented_repo(os.path.join(self.root, "repo")))
+        for prompt in (judges.match_prompt(self.lesson(), rules),
+                       judges.draft_prompt(self.lesson(), None, None)):
+            for rung in judges.RUNGS:
+                self.assertIn('"%s"' % rung, prompt)
+            self.assertIn("verbatim", prompt)
+
+    def test_judge_errors_never_carry_a_reply_value(self):
+        hostile = "zz-hidden-client /home/zz-secret/path"
+        good_verdict = {"verdict": "real", "description": "d", "signature": "s",
+                        "scope": "cross-repo"}
+        good_draft = {"rung": "note", "change": "c", "proof": "p", "removal": "", "adds": 0}
+        cases = [(judges.parse_verdict, dict(good_verdict, verdict=hostile)),
+                 (judges.parse_verdict, dict(good_verdict, scope=hostile)),
+                 (judges.parse_proposal, dict(good_draft, rung=hostile)),
+                 (judges.parse_proposal, dict(good_draft, adds=hostile)),
+                 (judges.parse_match, {"covered": True, "rule": "r", "rung": hostile}),
+                 (judges.parse_match, {"covered": hostile, "rule": "r", "rung": "note"}),
+                 (judges.parse_rounds, {"rounds": hostile})]
+        for parse, data in cases:
+            with self.subTest(parse=parse.__name__, data=data), \
+                    self.assertRaises(judges.JudgeError) as caught:
+                parse(json.dumps(data))
+            self.assertNotIn("zz-", str(caught.exception))
+        with self.assertRaises(judges.JudgeError) as caught:
+            judges.parse_verdict('{"verdict": "%s" %s}' % (hostile, hostile))
+        self.assertNotIn("zz-", str(caught.exception))
+
     def test_draft_prompt_names_the_covering_rule_and_asks_again_for_a_removal(self):
         covering = judges.Covering("the waiting bullet", "note")
         first = judges.draft_prompt(self.lesson(), covering, None)

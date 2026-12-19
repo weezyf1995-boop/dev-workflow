@@ -985,6 +985,18 @@ class ProposalTests(PassTestCase):
                 self.assertIn("- Proof: p. (%s)" % needed, body)
                 self.assertIn("full routing eval run with no Regression", body)
 
+    def test_a_short_rung_name_in_the_draft_reply_shows_as_the_canonical_rung(self):
+        judge = ScriptedJudge()
+        judge.draft = lambda *args, **kwargs: judges.parse_proposal(
+            '{"rung": "invariant", "change": "Add an invariant on waiting.", '
+            '"proof": "A routing eval case.", "removal": "", "adds": 0}')
+        self.run_pass(judge=judge)
+
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Rung: changeable-software invariant\n", body)
+        self.assertEqual(self.ledger()["lessons"][0]["proposal_rung"],
+                         "changeable-software invariant")
+
     def test_match_reads_the_workflow_file_the_skills_and_the_checks(self):
         self.run_pass()
 

@@ -43,6 +43,10 @@ VERDICTS = ("real", "harness", "none")
 SCOPES = ("cross-repo", "project-specific")
 # The four Rungs, highest first.
 RUNGS = ("check or lint rule", "eval case or test", "changeable-software invariant", "note")
+# The only short names a Judge reply may use for a Rung. Nothing else short
+# is accepted: a bare "rule" or "test" could be a confused reply.
+SHORT_RUNGS = {"invariant": "changeable-software invariant", "lint rule": "check or lint rule",
+               "check": "check or lint rule"}
 # The proof each Rung needs, in fixed words. Every Proposal also needs a full
 # routing eval run with no Regression.
 PROOF_FOR_RUNG = {
@@ -120,7 +124,8 @@ The Lesson: {signature}. {description}
 
 A rule covers the Lesson when it already tells agents not to make this mistake, or a \
 check already catches it. Name the one rule that covers it most directly, in a few words \
-of your own (where it sits and what it says), and the Rung it sits on, one of: {rungs}. \
+of your own (where it sits and what it says), and the Rung it sits on, \
+written exactly as one of these names, verbatim: {rungs}. \
 A passage in the workflow file is a note; a passage in a skill is a note unless the skill \
 calls it an invariant; a check script is a check or lint rule. {privacy}
 
@@ -132,7 +137,7 @@ The workflow file:
 The checks: {checks}
 
 Reply with one JSON object and nothing else:
-{{"covered": true, "rule": "the rule in a few words", "rung": "one of the four Rungs"}} \
+{{"covered": true, "rule": "the rule in a few words", "rung": "one Rung name, verbatim"}} \
 or {{"covered": false}}"""
 
 DRAFT_PROMPT = """You draft a Proposal for a recurring mistake made by AI coding agents that \
@@ -143,7 +148,8 @@ The Lesson: {signature}. {description} It appeared in {sessions} sessions.
 Existing rule that covers it: {covering}.
 Rung of an earlier fix: {earlier}.
 
-A fix can live on one of four Rungs, highest first: {rungs}. Choose the highest Rung \
+A fix can live on one of four Rungs, highest first: {rungs}. Give the Rung as one of \
+these names, verbatim. Choose the highest Rung \
 that can hold the lesson. A deterministic check is best when the mistake can be detected \
 mechanically. If the Lesson is covered by a rule or had an earlier fix, choose a Rung \
 higher than that one.
@@ -156,7 +162,7 @@ the change adds to the workflow file (0 if it adds none). If it adds any, name w
 removes or shortens there. {again}{privacy}
 
 Reply with one JSON object and nothing else:
-{{"rung": "one of the four Rungs", "change": "the change in one or two sentences", \
+{{"rung": "one Rung name, verbatim", "change": "the change in one or two sentences", \
 "proof": "the proof in one sentence", "removal": "what it removes, or empty", \
 "adds": 0, "no_proof": false}}"""
 
@@ -198,11 +204,15 @@ def judge_prompt(candidate, known):
                                after=candidate.after or "(none)")
 
 
+def rung_names():
+    return "; ".join('"%s"' % rung for rung in RUNGS)
+
+
 def match_prompt(lesson, rules):
     skills = "".join("The skill %s:\n<<<\n%s\n>>>\n" % (name, text)
                      for name, text in sorted(rules.skills.items()))
     return MATCH_PROMPT.format(signature=lesson["signature"], description=lesson["description"],
-                               rungs="; ".join(RUNGS), privacy=PRIVACY, workflow=rules.workflow,
+                               rungs=rung_names(), privacy=PRIVACY, workflow=rules.workflow,
                                skills=skills, checks=", ".join(rules.checks) or "(none)")
 
 
@@ -210,7 +220,7 @@ def draft_prompt(lesson, covering, earlier_rung, need_removal=False):
     rule = "%s (Rung: %s)" % covering if covering else "none"
     return DRAFT_PROMPT.format(signature=lesson["signature"], description=lesson["description"],
                                sessions=sessions_of(lesson), covering=rule,
-                               earlier=earlier_rung or "none", rungs="; ".join(RUNGS),
+                               earlier=earlier_rung or "none", rungs=rung_names(),
                                again=AGAIN if need_removal else "", privacy=PRIVACY)
 
 
@@ -225,8 +235,9 @@ def reply_object(reply):
         raise JudgeError("reply holds no JSON object")
     try:
         data = json.loads(match.group(0))
-    except ValueError as err:
-        raise JudgeError("reply JSON does not parse: %s" % err)
+    except ValueError:
+        # Fixed words only: the parser's message can quote the reply.
+        raise JudgeError("reply JSON does not parse")
     if not isinstance(data, dict):
         raise JudgeError("reply JSON is not an object")
     return data
@@ -243,20 +254,28 @@ def parse_verdict(reply):
     data = reply_object(reply)
     verdict = data.get("verdict")
     if verdict not in VERDICTS:
-        raise JudgeError("verdict %r is not one of %s" % (verdict, ", ".join(VERDICTS)))
+        raise JudgeError("the verdict in the reply is not one of %s" % ", ".join(VERDICTS))
     scope = data.get("scope")
     if scope not in SCOPES:
-        raise JudgeError("scope %r is not one of %s" % (scope, ", ".join(SCOPES)))
+        raise JudgeError("the scope in the reply is not one of %s" % ", ".join(SCOPES))
     signature = text_field(data, "signature", required=verdict == "real")
     return Verdict(verdict, text_field(data, "description"), signature, scope,
                    data.get("costly") is True)
 
 
 def rung_field(data):
-    rung = data.get("rung")
-    if rung not in RUNGS:
-        raise JudgeError("rung %r is not one of the four Rungs" % (rung,))
-    return rung
+    """The canonical Rung a reply names: a full Rung name or one of the
+    SHORT_RUNGS, in any case and spacing. Raises JudgeError, in fixed words,
+    for anything else."""
+    said = data.get("rung")
+    said = " ".join(said.lower().split()) if isinstance(said, str) else ""
+    for rung in RUNGS:
+        if said == rung:
+            return rung
+    if said in SHORT_RUNGS:
+        return SHORT_RUNGS[said]
+    # Fixed words only: the reply may echo private transcript text.
+    raise JudgeError("the rung in the reply is not one of the four Rungs")
 
 
 def parse_match(reply):
@@ -276,7 +295,7 @@ def parse_proposal(reply):
     rung = rung_field(data)
     adds = data.get("adds")
     if type(adds) is not int or adds < 0:
-        raise JudgeError("adds %r is not a count of bytes" % (adds,))
+        raise JudgeError("the adds in the reply is not a count of bytes")
     return Proposal(rung, text_field(data, "change"), text_field(data, "proof"),
                     text_field(data, "removal", required=False), adds)
 
