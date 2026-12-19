@@ -1047,6 +1047,7 @@ def minute_of(when):
 
 
 DAY = datetime.timedelta(days=1)
+HOUR = datetime.timedelta(hours=1)
 NOTE_DRAFT = judges.Proposal("note", "Say in the waiting bullet to poll.",
                              "A routing eval case that waits on a build.", "", 0)
 TEST_DRAFT = judges.Proposal("eval case or test", "Add an eval case that waits on a build.",
@@ -1133,7 +1134,7 @@ class LifecycleTests(PassTestCase):
     def test_the_sections_come_in_the_spec_order(self):
         self.first_pass()
         body, _ = self.later_pass(1)
-        order = ["New Proposals", "Proposals waiting on a ruling",
+        order = ["Scoreboard", "New Proposals", "Proposals waiting on a ruling",
                  "Proposals approved and waiting to land", "Fixes that did not hold",
                  "Harness faults", "Project-specific Lessons", "Debt", "Coverage"]
         self.assertEqual([body.index("## %s\n" % h) for h in order],
@@ -1248,7 +1249,7 @@ class LifecycleTests(PassTestCase):
 
     def saved(self):
         found = {}
-        for name in ("ledger.json", "passes.json"):
+        for name in ("ledger.json", "passes.json", "scoreboard.json"):
             with open(os.path.join(self.store, name), "rb") as f:
                 found[name] = f.read()
         return found
@@ -1289,6 +1290,154 @@ class LifecycleTests(PassTestCase):
                 self.assertIn("names a project folder", str(caught.exception))
                 self.assertNotIn(name.lower(), str(caught.exception).lower())
                 self.assertEqual(self.tracker.posts, [])
+
+
+def quiet_session(cwd="/srv/work/alpha", start=0):
+    """A session with no Candidate in it."""
+    return [human("list the files", start, cwd),
+            assistant("Here they are.", start + 1, cwd),
+            human("thanks", start + 2, cwd)]
+
+
+def ticket(at, sha, rounds="0", tokens="1000"):
+    lines = {}
+    if rounds is not None:
+        lines["Fix-rounds"] = rounds
+    if tokens is not None:
+        lines["Ticket-tokens"] = tokens
+    return commits.Commit(sha, at, lines)
+
+
+MONDAY = NOW.replace(hour=0)  # NOW is a Monday; the week before began a week earlier
+
+
+class ScoreboardTests(PassTestCase):
+    """Weeks run Monday to Sunday in UTC. NOW is Monday 9 March 2026 at noon,
+    so the week of 2 March has ended and the week of 9 March has not."""
+
+    def scoreboard(self, body):
+        return ProposalTests.section(self, body, "Scoreboard")
+
+    def history_file(self):
+        with open(os.path.join(self.store, "scoreboard.json"), encoding="utf-8") as f:
+            return {w["week_start"]: w for w in json.load(f)["weeks"]}
+
+    def session_at(self, when, kind=blocked_session, cwd="/srv/work/alpha"):
+        self.write_session(kind(cwd=cwd, start=minute_of(when)))
+
+    def body(self, now=NOW, found=()):
+        self.run_pass(now=now, history=StandInHistory(found))
+        return self.tracker.posts[-1][1]
+
+    def test_an_ended_week_shows_its_three_numbers(self):
+        for i in range(2):
+            self.session_at(MONDAY - 2 * DAY + i * HOUR, cwd="/srv/work/r%d" % i)
+        self.session_at(MONDAY - 3 * DAY, kind=quiet_session)
+        found = [ticket(MONDAY - 4 * DAY, "a" * 40, "1", "1000"),
+                 ticket(MONDAY - DAY, "b" * 40, "2", "3000")]
+
+        board = self.scoreboard(self.body(found=found))
+
+        self.assertIn("| 2026-03-02 | 0.67 | 1.50 | 2000 |", board)
+        self.assertNotIn("Slip)", board)
+        self.assertEqual(self.history_file()["2026-03-02"],
+                         {"week_start": "2026-03-02", "real_candidates": 2, "sessions_read": 3,
+                          "tickets_landed": 2, "fix_rounds": 3, "ticket_tokens": 4000,
+                          "estimated": False})
+
+    def test_a_ticket_counts_in_the_week_it_landed_and_only_once(self):
+        self.session_at(MONDAY - 2 * DAY)
+        found = [ticket(MONDAY - 8 * DAY, "a" * 40, "4", "800"),
+                 ticket(MONDAY - DAY, "b" * 40, "1", "500")]
+        self.body(found=found)
+        self.session_at(MONDAY + DAY + 3 * HOUR)
+        self.body(now=NOW + 7 * DAY, found=found + [ticket(MONDAY + DAY, "c" * 40, "0", "200")])
+
+        weeks = self.history_file()
+        self.assertEqual([weeks[w]["tickets_landed"] for w in sorted(weeks)], [1, 1, 1])
+        self.assertEqual(weeks["2026-03-02"]["fix_rounds"], 1)
+
+    def test_a_pass_run_mid_week_adds_to_the_counts_and_shows_no_part_week(self):
+        self.session_at(MONDAY + DAY)
+        body = self.body(now=MONDAY + 2 * DAY)
+        self.assertNotIn("2026-03-09", self.scoreboard(body))
+        self.assertEqual(self.history_file()["2026-03-09"]["sessions_read"], 1)
+
+        self.session_at(MONDAY + 4 * DAY, kind=quiet_session, cwd="/srv/work/beta")
+        body = self.body(now=MONDAY + 7 * DAY + HOUR)
+
+        self.assertEqual(self.history_file()["2026-03-09"]["sessions_read"], 2)
+        self.assertIn("| 2026-03-09 | 0.50 | n/a | n/a |", self.scoreboard(body))
+
+    def test_a_number_higher_than_the_week_before_is_a_slip(self):
+        self.session_at(MONDAY - 2 * DAY)
+        self.session_at(MONDAY - 2 * DAY + HOUR, kind=quiet_session, cwd="/srv/work/beta")
+        self.session_at(MONDAY + 2 * DAY, cwd="/srv/work/gamma")
+        found = [ticket(MONDAY - DAY, "a" * 40, "1", "5000"),
+                 ticket(MONDAY + DAY, "b" * 40, "2", "4000")]
+
+        board = self.scoreboard(self.body(now=NOW + 7 * DAY, found=found))
+
+        self.assertIn("| 2026-03-02 | 0.50 | 1.00 | 5000 |", board)
+        self.assertIn("| 2026-03-09 | 1.00 (Slip) | 2.00 (Slip) | 4000 |", board)
+
+    def test_a_week_with_nothing_or_a_blank_number_shows_na_and_cannot_slip(self):
+        # Week of 23 Feb: sessions and tickets. Week of 2 Mar: no sessions, a
+        # ticket with no tokens line. Week of 9 Mar: higher than 23 Feb on
+        # every number, but the week before it is n/a.
+        self.session_at(MONDAY - 14 * DAY, kind=quiet_session)
+        self.session_at(MONDAY + 2 * DAY)
+        found = [ticket(MONDAY - 13 * DAY, "a" * 40, "0", "100"),
+                 ticket(MONDAY - 6 * DAY, "b" * 40, "x", None),
+                 ticket(MONDAY + DAY, "c" * 40, "3", "900")]
+
+        board = self.scoreboard(self.body(now=NOW + 7 * DAY, found=found))
+
+        self.assertIn("| 2026-02-23 | 0.00 | 0.00 | 100 |", board)
+        self.assertIn("| 2026-03-02 | n/a | n/a | n/a |", board)
+        self.assertIn("| 2026-03-09 | 1.00 | 3.00 | 900 |", board)
+        self.assertNotIn("Slip)", board)
+
+    def test_the_history_persists_across_passes_in_the_private_store(self):
+        self.session_at(MONDAY - 2 * DAY)
+        self.body(found=[ticket(MONDAY - DAY, "a" * 40, "1", "700")])
+        self.assertTrue(os.path.exists(os.path.join(self.store, "scoreboard.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "scoreboard.json")))
+
+        board = self.scoreboard(self.body(now=NOW + 7 * DAY))
+
+        self.assertIn("| 2026-03-02 | 1.00 | 1.00 | 700 |", board)
+        self.assertIn("| 2026-03-09 | n/a | n/a | n/a |", board)
+
+    def test_before_any_week_has_ended_the_scoreboard_says_so(self):
+        self.session_at(MONDAY + DAY)
+        board = self.scoreboard(self.body(now=MONDAY + 2 * DAY))
+        self.assertIn("No week has ended since the Scoreboard began.", board)
+
+    def test_the_week_boundary_is_monday_midnight_utc(self):
+        # Sunday 1 March 23:59 UTC counts in the week of 23 Feb; Monday 2 March
+        # 01:00 at +03:00 is Sunday 22:00 UTC, so it counts there too. Monday
+        # 2 March 00:00 UTC begins the next week.
+        self.session_at(MONDAY - 7 * DAY - datetime.timedelta(minutes=1))
+        local = quiet_session(cwd="/srv/work/beta")
+        for record in local:
+            record["timestamp"] = "2026-03-02T01:00:00.000+03:00"
+        self.write_session(local)
+        self.session_at(MONDAY - 7 * DAY, kind=quiet_session, cwd="/srv/work/gamma")
+
+        board = self.scoreboard(self.body())
+
+        weeks = self.history_file()
+        self.assertEqual(weeks["2026-02-23"]["sessions_read"], 2)
+        self.assertEqual(weeks["2026-03-02"]["sessions_read"], 1)
+        self.assertIn("| 2026-02-23 | 0.50 | n/a | n/a |", board)
+        self.assertIn("| 2026-03-02 | 0.00 | n/a | n/a |", board)
+
+    def test_a_week_already_shown_takes_no_later_counts(self):
+        self.session_at(MONDAY - 2 * DAY)
+        self.body()
+        self.body(now=NOW + 7 * DAY, found=[ticket(MONDAY - DAY, "a" * 40, "5", "900")])
+        self.assertEqual(self.history_file()["2026-03-02"]["tickets_landed"], 0)
 
 
 class TrustGateTests(PassTestCase):
@@ -1359,7 +1508,7 @@ class FailedPassTests(PassTestCase):
 
     def store_files(self):
         found = {}
-        for name in ("ledger.json", "passes.json"):
+        for name in ("ledger.json", "passes.json", "scoreboard.json"):
             with open(os.path.join(self.store, name), "rb") as f:
                 found[name] = f.read()
         return found
@@ -1401,6 +1550,24 @@ class FailedPassTests(PassTestCase):
     def test_a_draft_not_above_the_covering_rule_fails_the_pass(self):
         judge = ScriptedJudge(covering=COVERED, draft=judges.Proposal("note", "c.", "p.", ""))
         self.assert_failed_cleanly(judge=judge, reason="Rung note is not above note")
+
+    def test_a_malformed_scoreboard_history_fails_the_pass_cleanly(self):
+        path = os.path.join(self.store, "scoreboard.json")
+        for weeks in (5, [5], [None], [{"week_start": "2026-03-02"}],
+                      [dict(week_start="2026-03-03", real_candidates=0, sessions_read=1,
+                            tickets_landed=0, fix_rounds=0, ticket_tokens=0,
+                            estimated=False)],
+                      [dict(week_start="2026-03-02", real_candidates="1", sessions_read=1,
+                            tickets_landed=0, fix_rounds=None, ticket_tokens=0,
+                            estimated=False)]):
+            with self.subTest(weeks=weeks):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump({"weeks": weeks}, f)
+                self.before = self.store_files()
+                message = self.assert_failed_cleanly(
+                    reason="the private store could not be read: the Scoreboard history "
+                           "is malformed")
+                self.assertNotIn("\n", message)
 
     def test_rules_that_cannot_be_read_fail_the_pass(self):
         os.remove(os.path.join(self.repo, repo_rules.BUDGET_FILE))

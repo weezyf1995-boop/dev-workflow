@@ -20,16 +20,18 @@ reads (enhancer/rules.py), and runs the whole pipeline:
   hold, HELD_AFTER quiet Passes make it held); for each cross-repo Lesson that
   has no Proposal or whose fix did not hold, ask the Judge for the rule that
   already covers it and then for a Proposal (_draft_all says how a Lesson
-  becomes Debt instead); write the issue; run
+  becomes Debt instead); add this Pass's counts to the Scoreboard history
+  (enhancer/scoreboard.py); write the issue, Scoreboard first; run
   the privacy check (which also refuses the names of the repositories on the
   Commit history's private list); post; and only after a successful post,
-  save the Lesson ledger and the Pass record.
+  save the Lesson ledger, the Scoreboard history and the Pass record.
 
 It returns a Report, or raises PassFailed with the reason. A failed Pass posts
 nothing and saves nothing except Evidence already written, so it can simply be
 run again.
 
-The private store holds evidence/<pass id>.jsonl, ledger.json, passes.json and
+The private store holds evidence/<pass id>.jsonl, ledger.json, passes.json,
+scoreboard.json and
 the Judge's result (enhancer/trust.py).
 It lives outside the repository.
 """
@@ -42,6 +44,7 @@ from enhancer import candidates as filters
 from enhancer import ledger as ledgers
 from enhancer import privacy
 from enhancer import rules as repo_rules
+from enhancer import scoreboard as scoreboards
 from enhancer import sessions
 from enhancer import trust
 from enhancer.judge import JUDGE_EFFORT, JUDGE_MODEL, PROOF_FOR_RUNG, RUNGS, JudgeError, higher
@@ -186,11 +189,12 @@ def _judge_order(carried, fresh):
 
 def _judge_all(found, judge, known, evidence):
     """Judge the first JUDGE_CAP Candidates. Returns (findings by signature,
-    Harness faults by grouping key, count not judged). A Candidate over the
+    Harness faults by grouping key, count not judged, the session of each
+    Candidate judged real). A Candidate over the
     cap, or whose judge call fails, is not judged; its Evidence says so, and
     the next Pass judges it first. A signature coined by an earlier Candidate
     in this Pass is offered to the later ones."""
-    findings, harness, not_judged = {}, collections.Counter(), 0
+    findings, harness, not_judged, real = {}, collections.Counter(), 0, []
     known = list(known)
     for candidate in found[JUDGE_CAP:]:
         evidence.write(candidate, not_judged="over the cap")
@@ -206,6 +210,7 @@ def _judge_all(found, judge, known, evidence):
             raise PassFailed("the Judge failed: %s: %s" % (type(err).__name__, err))
         evidence.write(candidate, verdict)
         if verdict.verdict == "real":
+            real.append(candidate.session)
             f = findings.get(verdict.signature)
             if f is None:
                 f = findings[verdict.signature] = {"description": verdict.description,
@@ -219,7 +224,7 @@ def _judge_all(found, judge, known, evidence):
             f["sessions"].add(candidate.session)
         elif verdict.verdict == "harness":
             harness[candidate.grouping_key or CORRECTION_KEY] += 1
-    return findings, harness, not_judged
+    return findings, harness, not_judged, real
 
 
 def _one_line(err):
@@ -265,17 +270,21 @@ def _read_rulings(ledger, tracker):
                 entry["status"] = ledgers.REJECTED
 
 
-def _land(ledger, history):
-    """An approved Lesson named by a commit's Lesson line lands, recording
-    the Rung of its Proposal and the commit. A commit that landed an earlier
-    fix of the same Lesson (fix_commits) does not land it again. Every main
-    branch is read in full: a fast-forward landing keeps the committer date
-    of the build, which can fall before the last Pass. An unreadable
-    repository fails the Pass."""
+def _landed_commits(history):
+    """Every commit on main carrying a fixed line. Every main branch is read
+    in full: a fast-forward landing keeps the committer date of the build,
+    which can fall before the last Pass. An unreadable repository fails the
+    Pass."""
     try:
-        found = history.fixed_line_commits(None)
+        return history.fixed_line_commits(None)
     except Exception as err:
         raise PassFailed("the Commit history could not be read: %s" % _one_line(err))
+
+
+def _land(ledger, found):
+    """An approved Lesson named by a commit's Lesson line lands, recording
+    the Rung of its Proposal and the commit. A commit that landed an earlier
+    fix of the same Lesson (fix_commits) does not land it again."""
     for commit in found:
         entry = next((e for e in ledger.with_status(ledgers.APPROVED)
                       if e["id"] == commit.lines.get("Lesson")
@@ -358,7 +367,8 @@ def _no_higher(entry):
     return "The rule that covers it is already a %s, so no Rung is higher" % RUNGS[0]
 
 
-def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held, cite):
+def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held, cite,
+                board):
     def ref(r):
         short = cite(r) if r else ""
         return " (%s)" % short if short else ""
@@ -366,8 +376,9 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_hel
     lines = ["Enhancer Pass %s, run %s." % (pass_id, now.strftime("%Y-%m-%d %H:%M UTC")),
              "",
              "Rule on each Proposal through triage: an approved Proposal becomes its own "
-             "ticket naming its Lesson id.",
-             "", "## New Proposals", ""]
+             "ticket naming its Lesson id.", ""]
+    lines += board.section(now)
+    lines += ["## New Proposals", ""]
     if not drafted:
         lines += ["None this Pass.", ""]
     for entry, proposal, covering in drafted:
@@ -446,6 +457,7 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     try:
         record = _load_record(record_path)
         ledger = ledgers.Ledger.load(ledger_path)
+        board = scoreboards.History.load(store)
     except (OSError, ValueError, KeyError) as err:
         raise PassFailed("the private store could not be read: %s" % err)
     since = _last_run(record)
@@ -468,7 +480,7 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
 
     try:
         evidence = _Evidence(evidence_folder, pass_id, now, folders, starts)
-        findings, harness, not_judged = _judge_all(found, judge, ledger.known(), evidence)
+        findings, harness, not_judged, real = _judge_all(found, judge, ledger.known(), evidence)
     except OSError as err:
         raise PassFailed("Evidence could not be written: %s" % err)
     new_sessions = {}
@@ -477,7 +489,8 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
                                          if signature not in counted.get(s, ())]
         ledger.record(pass_id, signature, f["description"], f["scope"], f["costly"], len(new))
     _read_rulings(ledger, tracker)
-    _land(ledger, history)
+    landed = _landed_commits(history)
+    _land(ledger, landed)
     not_held = _did_it_hold(ledger, new_sessions, starts, record)
     drafted = _draft_all(ledger, judge, rules)
 
@@ -487,8 +500,10 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
                 "candidates": len(found), "not_judged": not_judged, "carried": len(carried),
                 "lost": lost,
                 "signals": dict(collections.Counter(c.signal for c in found))}
+    board.add([s.start for s in read_sessions], [starts[r] for r in real if r in starts],
+              landed, since)
     title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held,
-                              tracker.short_ref)
+                              tracker.short_ref, board)
 
     excerpts = [text for c in found for text in (c.before, c.event, c.after)]
     # Carried Candidates' folders too: their sessions were read by an earlier Pass.
@@ -507,6 +522,7 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     for entry, _, _ in drafted:
         entry["pass_issue"] = issue
     ledger.save(ledger_path)
+    board.save(store)
     record.append({"id": pass_id, "run_at": now.isoformat(), "issue": issue,
                    "coverage": coverage})
     ledgers.write_json(record_path, {"passes": record})
