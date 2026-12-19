@@ -1,6 +1,6 @@
 """The Judge: the Enhancer's one model-calling part.
 
-Three operations so far:
+Four operations:
   judge(candidate, known) -> Verdict      known is [(signature, description)]
   match(lesson, rules) -> Covering, or None when no existing rule covers the
       Lesson; rules is the workflow file, the skills and the list of checks
@@ -9,8 +9,11 @@ Three operations so far:
       None when no proof can be written; covering is match's answer.
       need_removal is set when the Pass asks once more because the change
       would take the workflow file over its size budget and names no removal.
+  count_rounds(message) -> int   given the message of a ticket commit, the
+      number of review rounds that sent work back to the builder. Used only
+      by the first Pass's backfill; only the number leaves the call.
 A failed call raises JudgeError. A Pass counts a Candidate whose judge call
-fails as not judged; a failed match or draft fails the Pass.
+fails as not judged; a failed match, draft or count rounds fails the Pass.
 
 ClaudeJudge is the real Judge. It asks the Claude Code CLI in headless print
 mode, the same route evals/run.py takes, with no tools and no saved session,
@@ -157,6 +160,22 @@ Reply with one JSON object and nothing else:
 "proof": "the proof in one sentence", "removal": "what it removes, or empty", \
 "adds": 0, "no_proof": false}}"""
 
+COUNT_ROUNDS_PROMPT = """You read the message of one commit that landed a ticket built by an \
+AI coding agent. Each ticket is built by a builder, then reviewed; a review round that finds \
+problems sends the work back to the builder for a fix, and the ticket is reviewed again. \
+Count the review rounds that sent work back to the builder. A ticket that passed review \
+first time has 0. If the message has a line "Fix-rounds: <n>", that is the count. \
+Otherwise judge from what the message says about its reviewers, their verdicts and any \
+fixes made after review; if it says nothing about either, the count is 0.
+
+The commit message:
+<<<
+{message}
+>>>
+
+Reply with one JSON object and nothing else:
+{{"rounds": 0}}"""
+
 AGAIN = ("Your last draft added to the workflow file and named no removal, which would take \
 it over its size budget. Name what the change removes or shortens in the workflow file, \
 or add nothing to it. ")
@@ -193,6 +212,10 @@ def draft_prompt(lesson, covering, earlier_rung, need_removal=False):
                                sessions=sessions_of(lesson), covering=rule,
                                earlier=earlier_rung or "none", rungs="; ".join(RUNGS),
                                again=AGAIN if need_removal else "", privacy=PRIVACY)
+
+
+def count_rounds_prompt(message):
+    return COUNT_ROUNDS_PROMPT.format(message=message.strip())
 
 
 def reply_object(reply):
@@ -258,6 +281,14 @@ def parse_proposal(reply):
                     text_field(data, "removal", required=False), adds)
 
 
+def parse_rounds(reply):
+    rounds = reply_object(reply).get("rounds")
+    if type(rounds) is not int or rounds < 0:
+        # Fixed words only: the reply may echo a private commit message.
+        raise JudgeError("the rounds in the reply are not a count")
+    return rounds
+
+
 KEEP_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_")
 
 
@@ -309,3 +340,6 @@ class ClaudeJudge:
     def draft(self, lesson, covering, earlier_rung, need_removal=False):
         return parse_proposal(self.ask(draft_prompt(lesson, covering, earlier_rung,
                                                     need_removal)))
+
+    def count_rounds(self, message):
+        return parse_rounds(self.ask(count_rounds_prompt(message)))

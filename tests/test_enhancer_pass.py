@@ -161,6 +161,7 @@ class ScriptedJudge:
         self.judged = []
         self.matched = []
         self.drafts = []
+        self.counted = []
 
     def judge(self, candidate, known):
         self.judged.append(candidate)
@@ -196,6 +197,16 @@ class ScriptedJudge:
                                "polls.", "")
 
 
+    def count_rounds(self, message):
+        """The Fix-rounds line when there is one, else the number of times
+        the message says a review sent the work back."""
+        self.counted.append(message)
+        lines = commits.fixed_lines(message)
+        if lines.get("Fix-rounds", "").isdigit():
+            return int(lines["Fix-rounds"])
+        return message.count("sent back")
+
+
 class StandInTracker:
     """Records posts. Rulings are {issue: Ruling}; an issue not in them is
     open with no tickets."""
@@ -224,15 +235,32 @@ class StandInTracker:
         return "issue-%d" % len(self.posts)
 
 
+def message_of(commit):
+    """An invented ticket commit message carrying a commit's fixed lines."""
+    return "Invented ticket\n\nReviewed by a stand-in: approve.\n\n" + "".join(
+        "%s: %s\n" % kv for kv in commit.lines.items())
+
+
 class StandInHistory:
     """Commits carrying fixed lines, in order; names are the private
-    repository names the privacy check must refuse."""
+    repository names the privacy check must refuse. messages are every
+    commit's message (commits.Message); by default, one per commit in found."""
 
-    def __init__(self, found=(), names=(), fail=False):
+    def __init__(self, found=(), names=(), fail=False, messages=None, fail_messages=False):
         self.found = list(found)
         self.private = list(names)
         self.fail = fail
         self.since = []
+        self.messages = (list(messages) if messages is not None else
+                         [commits.Message(c.sha, c.at, message_of(c)) for c in self.found])
+        self.fail_messages = fail_messages
+        self.periods = []
+
+    def all_messages(self, start, end):
+        self.periods.append((start, end))
+        if self.fail_messages:
+            raise commits.CommitHistoryError("repository 1 on the list could not be read")
+        return [m for m in self.messages if start <= m.at < end]
 
     def fixed_line_commits(self, since):
         self.since.append(since)
@@ -613,7 +641,7 @@ class SignalTests(PassTestCase):
         self.run_pass(judge=ScriptedJudge(fail_judge_on="not what I asked"))
 
         [(_, body)] = self.tracker.posts
-        coverage = body.split("## Coverage\n\n")[1]
+        coverage = body.split("## Coverage\n\n")[1].split("\n## Cost")[0]
         self.assertEqual(coverage,
                          "- Sessions read: vps 2\n"
                          "- Sessions skipped (working folder under the temp directory): 1\n"
@@ -1311,9 +1339,23 @@ def ticket(at, sha, rounds="0", tokens="1000"):
 MONDAY = NOW.replace(hour=0)  # NOW is a Monday; the week before began a week earlier
 
 
+def earlier_pass(store, run_at):
+    """A Pass record holding one earlier Pass, so the next Pass is not the
+    first and does not backfill."""
+    ledgers.write_json(os.path.join(store, "passes.json"), {"passes": [
+        {"id": run_at.strftime("P-%Y%m%dT%H%M%SZ"), "run_at": run_at.isoformat(),
+         "issue": "issue-0", "coverage": {"not_judged": 0}}]})
+
+
 class ScoreboardTests(PassTestCase):
     """Weeks run Monday to Sunday in UTC. NOW is Monday 9 March 2026 at noon,
-    so the week of 2 March has ended and the week of 9 March has not."""
+    so the week of 2 March has ended and the week of 9 March has not. An
+    earlier Pass ran ten weeks before, so these Passes do not backfill
+    (BackfillTests)."""
+
+    def setUp(self):
+        super().setUp()
+        earlier_pass(self.store, MONDAY - 70 * DAY)
 
     def scoreboard(self, body):
         return ProposalTests.section(self, body, "Scoreboard")
@@ -1438,6 +1480,206 @@ class ScoreboardTests(PassTestCase):
         self.body()
         self.body(now=NOW + 7 * DAY, found=[ticket(MONDAY - DAY, "a" * 40, "5", "900")])
         self.assertEqual(self.history_file()["2026-03-02"]["tickets_landed"], 0)
+
+
+BACKFILL_START = MONDAY - 56 * DAY  # Monday 12 January 2026, eight full weeks before NOW
+
+
+def ticket_message(at, sha, text):
+    return commits.Message(sha, at, "Invented ticket\n\n%s\n" % text)
+
+
+class BackfillTests(PassTestCase):
+    """The first Pass, with no Pass record, reads the eight full weeks before
+    its own as a baseline. NOW is Monday 9 March 2026, so it reads from
+    Monday 12 January."""
+
+    def scoreboard(self, body):
+        return ProposalTests.section(self, body, "Scoreboard")
+
+    def history_file(self):
+        return ScoreboardTests.history_file(self)
+
+    def session_at(self, when, kind=blocked_session, cwd="/srv/work/alpha"):
+        self.write_session(kind(cwd=cwd, start=minute_of(when)))
+
+    def test_the_first_pass_reads_eight_ended_weeks_and_nothing_before(self):
+        self.session_at(BACKFILL_START - datetime.timedelta(minutes=1), cwd="/srv/work/old")
+        self.session_at(BACKFILL_START)
+        self.session_at(MONDAY - 35 * DAY, kind=quiet_session, cwd="/srv/work/beta")
+        self.session_at(MONDAY + HOUR, cwd="/srv/work/gamma")
+
+        report = self.run_pass()
+
+        self.assertEqual(report.coverage["read"], {"vps": 3})
+        weeks = self.history_file()
+        self.assertEqual(sorted(weeks)[0], "2026-01-12")
+        self.assertEqual(weeks["2026-01-12"]["sessions_read"], 1)
+        self.assertEqual(weeks["2026-02-02"]["sessions_read"], 1)
+        self.assertEqual([weeks[w]["estimated"] for w in sorted(weeks)], [True] * 8 + [False])
+        board = self.scoreboard(self.tracker.posts[0][1])
+        self.assertIn("| 2026-01-12 | 1.00 | n/a | n/a |", board)
+        self.assertIn("| 2026-02-02 | 0.00 | n/a | n/a |", board)
+        self.assertEqual(board.count("\n| 2026-"), 8)
+
+    def test_backfilled_fix_rounds_are_estimated_and_tokens_show_na(self):
+        self.session_at(MONDAY - 3 * DAY)
+        messages = [
+            ticket_message(MONDAY - 4 * DAY, "a" * 40,
+                           "Standards review: FAIL, sent back; sent back again; then PASS."),
+            ticket_message(MONDAY - 2 * DAY, "b" * 40, "Reviewers: Standards PASS first time."),
+            commits.Message("c" * 40, MONDAY - DAY, "Update the notes\n"),
+            ticket_message(BACKFILL_START - DAY, "d" * 40, "Standards review: FAIL, sent back."),
+            ticket_message(MONDAY + HOUR, "e" * 40, "Standards review: FAIL, sent back.")]
+        found = [ticket(MONDAY + HOUR, "e" * 40, "1", "900")]
+
+        self.run_pass(history=StandInHistory(found, messages=messages))
+
+        self.assertEqual(self.history.periods, [(BACKFILL_START, MONDAY)])
+        self.assertEqual(len(self.judge.counted), 2)
+        board = self.scoreboard(self.tracker.posts[0][1])
+        self.assertIn("| 2026-03-02 | 1.00 | 1.00 (estimated) | n/a |", board)
+        weeks = self.history_file()
+        self.assertEqual(weeks["2026-03-02"],
+                         {"week_start": "2026-03-02", "real_candidates": 1, "sessions_read": 1,
+                          "tickets_landed": 2, "fix_rounds": 2, "ticket_tokens": None,
+                          "estimated": True})
+        self.assertEqual((weeks["2026-03-09"]["tickets_landed"],
+                          weeks["2026-03-09"]["ticket_tokens"],
+                          weeks["2026-03-09"]["estimated"]), (1, 900, False))
+        self.assertNotIn("2026-01-05", weeks)
+
+    def test_the_cap_applies_to_each_backfilled_week(self):
+        self.write_session(many_blocks(151, WAIT_BLOCK, "/srv/work/alpha",
+                                       start=minute_of(MONDAY - 35 * DAY)))
+        self.write_session(many_blocks(151, WAIT_BLOCK, "/srv/work/beta",
+                                       start=minute_of(MONDAY - 21 * DAY)))
+
+        report = self.run_pass()
+
+        self.assertEqual(len(self.judge.judged), 300)
+        self.assertEqual(report.coverage["not_judged"], 2)
+        over = [line for line in self.evidence() if "not_judged" in line["judge"]]
+        self.assertEqual(len(over), 2)
+        self.assertEqual({line["folder"] for line in over}, {"/srv/work/alpha",
+                                                             "/srv/work/beta"})
+
+    def test_backfilled_sessions_can_form_lessons(self):
+        self.session_at(MONDAY - 49 * DAY, cwd="/srv/work/alpha")
+        self.session_at(MONDAY - 14 * DAY, cwd="/srv/work/beta")
+
+        report = self.run_pass()
+
+        self.assertEqual(report.proposals, ["L-0001"])
+        [(_, body)] = self.tracker.posts
+        self.assertIn("### L-0001", body)
+        self.assertIn("Sessions: 2", body)
+
+    def test_a_second_pass_does_not_backfill_again(self):
+        self.session_at(MONDAY - 14 * DAY)
+        history = StandInHistory(messages=[ticket_message(MONDAY - 13 * DAY, "a" * 40,
+                                                          "Reviewers: Standards PASS.")])
+        self.run_pass(history=history)
+        self.assertEqual(len(self.judge.counted), 1)
+        self.session_at(MONDAY - 20 * DAY, cwd="/srv/work/beta")  # began before the last Pass
+        self.session_at(MONDAY + 2 * DAY, cwd="/srv/work/gamma")
+
+        report = self.run_pass(now=NOW + 7 * DAY, history=history)
+
+        self.assertEqual(len(history.periods), 1)
+        self.assertEqual(self.judge.counted, [])
+        self.assertEqual(report.coverage["read"], {"vps": 1})
+        self.assertIsNone(report.coverage["backfill"])
+        self.assertNotIn("## Baseline", self.tracker.posts[0][1])
+        self.assertEqual(self.history_file()["2026-03-09"]["estimated"], False)
+
+    def test_the_first_pass_issue_states_the_backfills_cost(self):
+        self.session_at(MONDAY - 14 * DAY)
+        self.write_session(corrected_session(cwd="/srv/work/beta",
+                                             start=minute_of(MONDAY - 7 * DAY)))
+        self.session_at(MONDAY + HOUR, cwd="/srv/work/gamma")
+        messages = [ticket_message(MONDAY - 13 * DAY, "a" * 40,
+                                   "Reviewers: Standards PASS; Spec PASS.")]
+
+        report = self.run_pass(history=StandInHistory(messages=messages))
+
+        body = self.tracker.posts[0][1]
+        self.assertTrue(body.endswith(
+            "\n## Cost\n\n- Baseline, paid once by this first Pass: the 8 weeks from "
+            "2026-01-12, 2 Judge calls on their Candidates and 1 count rounds calls, one per "
+            "ticket commit, 3 Judge calls in all.\n"), body[-400:])
+        self.assertLess(body.index("## Coverage"), body.index("## Cost"))
+        self.assertNotIn("## Baseline", body)
+        self.assertEqual(report.coverage["backfill"],
+                         {"from": "2026-01-12", "judge_calls": 2, "count_rounds_calls": 1})
+
+    def test_only_commits_naming_a_review_and_its_verdict_are_tickets(self):
+        tickets = ["Reviewers: Standards (model, effort) PASS; Spec PASS.",
+                   "Reviews (diff only):\n- Standards: PASS",
+                   "Standards review: fail, two blocking, fixed in one round.",
+                   "Spec reviewer: no blocking findings.",
+                   "Reviewed-by: standards / pass"]
+        others = ["Workflow: lean ticket reviews\n\nReviewers read the diff only.",
+                  "Plan: review the wave plan next week.",
+                  "Checks: no vacuous pass outside a repository.",
+                  "Reviews:\n\nnone yet, PASS pending"]
+        messages = [ticket_message(MONDAY - (13 - i) * DAY, "%040d" % i, text)
+                    for i, text in enumerate(tickets + others)]
+
+        self.run_pass(history=StandInHistory(messages=messages))
+
+        self.assertEqual([m.split("\n\n", 1)[1].strip() for m in self.judge.counted],
+                         tickets)
+
+    def test_a_failed_count_or_unreadable_history_fails_the_pass_and_saves_nothing(self):
+        class FailingCount(ScriptedJudge):
+            def __init__(self, answer):
+                super().__init__()
+                self.answer = answer
+
+            def count_rounds(self, message):
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return self.answer
+
+        message = [ticket_message(MONDAY - 13 * DAY, "a" * 40, "Reviewers: Standards PASS.")]
+        cases = {"a failed call": (FailingCount(judges.JudgeError("scripted")),
+                                   StandInHistory(messages=message)),
+                 "not a count": (FailingCount("2"), StandInHistory(messages=message)),
+                 "a negative count": (FailingCount(-1), StandInHistory(messages=message)),
+                 "unreadable": (ScriptedJudge(), StandInHistory(fail_messages=True))}
+        self.session_at(MONDAY - 14 * DAY)
+        for name, (judge, history) in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(passes.PassFailed) as caught:
+                    self.run_pass(judge=judge, history=history)
+                self.assertNotIn("\n", str(caught.exception))
+                self.assertEqual(self.tracker.posts, [])
+                for saved in ("ledger.json", "passes.json", "scoreboard.json"):
+                    self.assertFalse(os.path.exists(os.path.join(self.store, saved)))
+
+    def test_a_hostile_count_reply_never_reaches_the_failure_reason(self):
+        class EchoingJudge(ScriptedJudge):
+            count_rounds = judges.ClaudeJudge(
+                ask=lambda prompt: '{"rounds": "zz-hidden-client /home/someone/x"}').count_rounds
+
+        self.session_at(MONDAY - 14 * DAY)
+        with self.assertRaises(passes.PassFailed) as caught:
+            self.run_pass(judge=EchoingJudge(), history=StandInHistory(messages=[
+                ticket_message(MONDAY - 13 * DAY, "a" * 40, "Reviewers: Standards PASS.")]))
+        self.assertIn("count rounds", str(caught.exception))
+        for word in ("zz-hidden", "/home/"):
+            self.assertNotIn(word, str(caught.exception))
+
+    def test_commit_messages_never_reach_the_issue(self):
+        self.session_at(MONDAY - 14 * DAY)
+        secret = ("Standards review for zz-hidden-client in /home/someone/zz-hidden-repo: "
+                  "PASS after the reviewer sent back the parser change")
+        self.run_pass(history=StandInHistory(messages=[
+            ticket_message(MONDAY - 13 * DAY, "a" * 40, secret)]))
+        body = self.tracker.posts[0][1]
+        for word in ("zz-hidden", "/home/", "parser", "Invented ticket"):
+            self.assertNotIn(word, body)
 
 
 class TrustGateTests(PassTestCase):

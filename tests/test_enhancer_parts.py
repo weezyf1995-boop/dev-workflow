@@ -329,6 +329,21 @@ class RealJudgeTests(TempTestCase):
                      "The checks: 10-sample.sh", "waited in the shell", '"covered"'):
             self.assertIn(part, prompt)
 
+    def test_count_rounds_prompt_carries_the_message_and_replies_parse(self):
+        prompt = judges.count_rounds_prompt("  Invented ticket\n\nReviewed twice.\n")
+        self.assertIn("<<<\nInvented ticket\n\nReviewed twice.\n>>>", prompt)
+        self.assertIn('{"rounds": 0}', prompt)
+        self.assertEqual(judges.parse_rounds('```json\n{"rounds": 2}\n```'), 2)
+        for bad in ("none", '{"rounds": -1}', '{"rounds": "2"}', '{"rounds": 1.5}',
+                    '{"rounds": true}', '{}', '{"rounds": "zz-hidden-client"}'):
+            with self.subTest(bad=bad), self.assertRaises(judges.JudgeError) as caught:
+                judges.parse_rounds(bad)
+            self.assertNotIn("zz-hidden", str(caught.exception))
+        asked = []
+        judge = judges.ClaudeJudge(ask=lambda prompt: asked.append(prompt) or '{"rounds": 3}')
+        self.assertEqual(judge.count_rounds("Invented ticket"), 3)
+        self.assertIn("Invented ticket", asked[0])
+
     def test_draft_prompt_names_the_covering_rule_and_asks_again_for_a_removal(self):
         covering = judges.Covering("the waiting bullet", "note")
         first = judges.draft_prompt(self.lesson(), covering, None)
@@ -547,6 +562,35 @@ class GitHistoryTests(TempTestCase):
             sha, datetime.datetime(2026, 3, 10, 9, tzinfo=datetime.timezone.utc),
             {"Fix-rounds": "1", "Ticket-tokens": "5000", "Lesson": "L-0002"})])
         self.assertEqual(len(commits.GitHistory([repo]).fixed_line_commits(None)), 2)
+
+    def test_all_messages_on_main_in_a_period(self):
+        repo = self.make_repo("tool-one")
+        self.commit(repo, "Before the period", "2026-03-01T09:00:00+00:00")
+        first = self.commit(repo, "Plain change\n\nReviewed: approved.",
+                            "2026-03-02T00:00:00+00:00")
+        self.commit(repo, "At the end, so outside", "2026-03-09T00:00:00+00:00")
+        self.git(repo, "checkout", "-q", "-b", "side")
+        self.commit(repo, "Side branch", "2026-03-05T09:00:00+00:00")
+        other = self.make_repo("tool-two", branch="master")
+        second = self.commit(other, "Other\n\nFix-rounds: 1", "2026-03-04T09:00:00+00:00")
+
+        found = commits.GitHistory([repo, other]).all_messages(
+            datetime.datetime(2026, 3, 2, tzinfo=datetime.timezone.utc),
+            datetime.datetime(2026, 3, 9, tzinfo=datetime.timezone.utc))
+        self.assertEqual([(m.sha, m.message.strip()) for m in found],
+                         [(first, "Plain change\n\nReviewed: approved."),
+                          (second, "Other\n\nFix-rounds: 1")])
+        self.assertEqual(found[0].at, datetime.datetime(2026, 3, 2, tzinfo=datetime.timezone.utc))
+
+    def test_all_messages_fails_on_an_unreadable_repository_without_naming_it(self):
+        good = self.make_repo("tool-one")
+        self.commit(good, "x", "2026-03-10T09:00:00+00:00")
+        bad = os.path.join(self.root, "secret-client-gone")
+        history = commits.GitHistory([good, bad], private=[good, bad])
+        with self.assertRaises(commits.CommitHistoryError) as caught:
+            history.all_messages(NOW - datetime.timedelta(days=7), NOW)
+        self.assertIn("repository 2 on the list", str(caught.exception))
+        self.assertNotIn("secret", str(caught.exception))
 
     def test_a_message_holding_control_characters_parses(self):
         repo = self.make_repo("tool-one")

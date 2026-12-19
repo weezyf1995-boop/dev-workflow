@@ -15,6 +15,9 @@ runs as normal.
 The Commit history reads the main branch of this repository and of every
 repository on the private list in the store (enhancer/commits.py, LIST_FILE).
 --repo names the GitHub repository to post to (default: the one gh finds).
+A store with no Pass record makes this the first Pass, which backfills the
+eight weeks before it as a baseline (enhancer/passes.py) and costs up to 150
+Judge calls a week plus one per ticket commit in those weeks.
 
 Prints one line naming the Pass and its issue. Exits 0 on success, 1 when the
 Pass failed (with the reason; nothing was posted and only Evidence was saved),

@@ -9,6 +9,11 @@ dated in a week that is already final is not counted. A week is final once a Pas
 ended: a later Pass adds nothing to it, and only final weeks are shown, so a
 Pass run mid-week adds to the counts and shows no part-week.
 
+The first Pass backfills (enhancer/passes.py): for each of the BACKFILL_WEEKS
+weeks before its own, fix rounds are the Judge's estimate from the ticket
+commits' messages, the week is marked estimated, and tokens per ticket are
+blank, since they cannot be known.
+
 The three numbers: Candidates judged real per session read; fix rounds per
 landed ticket; tokens per landed ticket. A week with no sessions, no landed
 tickets or a blank count shows n/a for that number. A Slip is a number higher
@@ -26,6 +31,7 @@ from enhancer.ledger import write_json
 
 SCOREBOARD_FILE = "scoreboard.json"
 SHOWN_WEEKS = 8
+BACKFILL_WEEKS = 8
 WEEK = datetime.timedelta(days=7)
 NA = "n/a"
 FIELDS = ("week_start", "real_candidates", "sessions_read", "tickets_landed", "fix_rounds",
@@ -133,6 +139,17 @@ class History:
                 tickets_landed=len(lines),
                 fix_rounds=_sum([_count(line.get("Fix-rounds")) for line in lines]),
                 ticket_tokens=_sum([_count(line.get("Ticket-tokens")) for line in lines]))
+
+    def backfill(self, weeks, rounds):
+        """Set the tickets of each backfilled week from the Judge's estimates:
+        rounds is {Monday: [fix rounds of each ticket landed that week]}.
+        Tokens per ticket are blank and the week is marked estimated. This
+        replaces what add() counted for those weeks, exact Fix-rounds lines
+        included: a backfilled week's numbers are all estimates."""
+        for week in weeks:
+            found = rounds.get(week, [])
+            self._entry(week).update(tickets_landed=len(found), fix_rounds=sum(found),
+                                     ticket_tokens=None, estimated=True)
 
     @staticmethod
     def _numbers(entry):

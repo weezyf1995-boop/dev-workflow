@@ -7,9 +7,11 @@ reads (enhancer/rules.py), and runs the whole pipeline:
 
   confirm the trust gate (the Judge's result in the private store, made on
   the pinned model and effort, clears both Bars); read the sessions that
-  began since the last Pass; filter them to Candidates;
+  began since the last Pass (the first Pass, with no Pass record, backfills
+  instead: see _backfill_start); filter them to Candidates;
   put them in the Judge's order behind the Candidates the last Pass did not
-  judge; judge at most JUDGE_CAP of them (writing Evidence for every one,
+  judge; judge at most JUDGE_CAP of them (in the first Pass, at most
+  JUDGE_CAP for each week; writing Evidence for every one,
   judged or not, as it goes); record the real ones in the Lesson ledger
   under their signatures, counting each session once per signature across
   Passes (a carried Candidate's session may already be counted); read the
@@ -20,7 +22,9 @@ reads (enhancer/rules.py), and runs the whole pipeline:
   hold, HELD_AFTER quiet Passes make it held); for each cross-repo Lesson that
   has no Proposal or whose fix did not hold, ask the Judge for the rule that
   already covers it and then for a Proposal (_draft_all says how a Lesson
-  becomes Debt instead); add this Pass's counts to the Scoreboard history
+  becomes Debt instead); in the first Pass only, ask the Judge to count the
+  fix rounds of each ticket commit landed in the backfilled weeks; add this
+  Pass's counts to the Scoreboard history
   (enhancer/scoreboard.py); write the issue, Scoreboard first; run
   the privacy check (which also refuses the names of the repositories on the
   Commit history's private list); post; and only after a successful post,
@@ -39,6 +43,7 @@ import collections
 import datetime
 import json
 import os
+import re
 
 from enhancer import candidates as filters
 from enhancer import ledger as ledgers
@@ -51,6 +56,13 @@ from enhancer.judge import JUDGE_EFFORT, JUDGE_MODEL, PROOF_FOR_RUNG, RUNGS, Jud
 from enhancer.tracker import TrackerError
 
 JUDGE_CAP = 150
+# A ticket commit names each reviewer and its verdict (the workflow's
+# one-commit-per-ticket rule), so in the backfill a commit is a ticket when its
+# message names a review ("Standards review", "Spec reviewer", "Reviewers",
+# "Reviews", "Reviewed-by", ...) with a verdict on the same or the next line.
+TICKET_COMMIT = re.compile(
+    r"\b(?:(?:standards|spec|fix)[ \t]+review(?:er)?s?|review(?:s|ers)|reviewed[ -]by)\b"
+    r"[^\n]*(?:\n[^\n]*)?\b(?:pass(?:ed)?|fail(?:ed)?|approved?|blocking)\b", re.I)
 CORRECTION_KEY = "correction"  # how a Harness fault found by a correction is grouped
 ROUTING_PROOF = "a full routing eval run with no Regression, as every Proposal needs"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -187,8 +199,58 @@ def _judge_order(carried, fresh):
     return carried + events + corrections[::-1]
 
 
-def _judge_all(found, judge, known, evidence):
-    """Judge the first JUDGE_CAP Candidates. Returns (findings by signature,
+def _backfill_start(now):
+    """Where the first Pass begins reading: the start (Monday 00:00 UTC) of
+    the BACKFILL_WEEKS-th full week before the week it runs in."""
+    week = scoreboards.week_of(now) - scoreboards.BACKFILL_WEEKS * scoreboards.WEEK
+    return datetime.datetime.combine(week, datetime.time(), datetime.timezone.utc)
+
+
+def _split(carried, fresh, starts, weekly):
+    """(the Candidates to judge, the rest), each in the Judge's order. A
+    Pass judges at most JUDGE_CAP; the first Pass (weekly) at most JUDGE_CAP
+    for each week its Candidates' sessions began in, oldest week first."""
+    if not weekly:
+        found = _judge_order(carried, fresh)
+        return found[:JUDGE_CAP], found[JUDGE_CAP:]
+    by_week = collections.defaultdict(list)
+    for c in fresh:
+        by_week[scoreboards.week_of(starts[c.session])].append(c)
+    judged, rest = [], []
+    for week in sorted(by_week):
+        found = _judge_order([], by_week[week])
+        judged += found[:JUDGE_CAP]
+        rest += found[JUDGE_CAP:]
+    return judged, rest
+
+
+def _count_rounds(judge, history, start, end):
+    """The backfill's estimate of fix rounds: {Monday: [rounds of each ticket
+    commit landed that week]}, and how many commits were counted. Only the
+    Judge's numbers leave here; the messages never reach the issue. An
+    unreadable repository or a failed count fails the Pass."""
+    try:
+        messages = history.all_messages(start, end)
+    except Exception as err:
+        raise PassFailed("the Commit history could not be read: %s" % _one_line(err))
+    rounds, seen = collections.defaultdict(list), set()
+    for commit in messages:
+        if commit.sha in seen or not TICKET_COMMIT.search(commit.message):
+            continue
+        seen.add(commit.sha)
+        try:
+            n = judge.count_rounds(commit.message)
+            if type(n) is not int or n < 0:
+                raise JudgeError("the count is not a whole number")
+        except Exception as err:
+            raise PassFailed("the count rounds call failed: %s" % _one_line(err))
+        rounds[scoreboards.week_of(commit.at)].append(n)
+    return rounds, len(seen)
+
+
+def _judge_all(found, over, judge, known, evidence):
+    """Judge the Candidates in found; over is the rest, over the cap.
+    Returns (findings by signature,
     Harness faults by grouping key, count not judged, the session of each
     Candidate judged real). A Candidate over the
     cap, or whose judge call fails, is not judged; its Evidence says so, and
@@ -196,10 +258,10 @@ def _judge_all(found, judge, known, evidence):
     in this Pass is offered to the later ones."""
     findings, harness, not_judged, real = {}, collections.Counter(), 0, []
     known = list(known)
-    for candidate in found[JUDGE_CAP:]:
+    for candidate in over:
         evidence.write(candidate, not_judged="over the cap")
-    not_judged += len(found[JUDGE_CAP:])
-    for candidate in found[:JUDGE_CAP]:
+    not_judged += len(over)
+    for candidate in found:
         try:
             verdict = judge.judge(candidate, known)
         except JudgeError as err:
@@ -444,6 +506,15 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_hel
                      "is gone: %d" % coverage["lost"])
     if coverage["not_judged"]:
         lines.append("- Candidates not judged go first in the next Pass.")
+    backfill = coverage.get("backfill")
+    if backfill:
+        lines += ["", "## Cost", "",
+                  "- Baseline, paid once by this first Pass: the %d weeks from %s, %d Judge "
+                  "calls on their Candidates and %d count rounds calls, one per ticket commit, "
+                  "%d Judge calls in all."
+                  % (scoreboards.BACKFILL_WEEKS, backfill["from"], backfill["judge_calls"],
+                     backfill["count_rounds_calls"],
+                     backfill["judge_calls"] + backfill["count_rounds_calls"])]
     return "Enhancer Pass %s" % now.strftime("%Y-%m-%d"), "\n".join(lines) + "\n"
 
 
@@ -461,6 +532,8 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     except (OSError, ValueError, KeyError) as err:
         raise PassFailed("the private store could not be read: %s" % err)
     since = _last_run(record)
+    first = not record
+    start = _backfill_start(now) if first else None
     try:
         rules = repo_rules.load(repo)
     except (OSError, ValueError) as err:
@@ -472,15 +545,19 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     except (OSError, ValueError, KeyError, TypeError) as err:
         raise PassFailed("the last Pass's Evidence could not be read: %s" % err)
 
-    readings = [source.read(since) for source in sources]
+    # A Session source yields sessions that began after the time it is given.
+    readings = [source.read(start - datetime.timedelta(microseconds=1) if first else since)
+                for source in sources]
     read_sessions = sorted((s for r in readings for s in r.sessions), key=lambda s: s.start)
-    found = _judge_order(carried, filters.find_candidates(read_sessions))
     folders.update((s.ref, s.folder) for s in read_sessions)
     starts.update((s.ref, s.start) for s in read_sessions)
+    to_judge, over = _split(carried, filters.find_candidates(read_sessions), starts, first)
+    found = to_judge + over
 
     try:
         evidence = _Evidence(evidence_folder, pass_id, now, folders, starts)
-        findings, harness, not_judged, real = _judge_all(found, judge, ledger.known(), evidence)
+        findings, harness, not_judged, real = _judge_all(to_judge, over, judge, ledger.known(),
+                                                         evidence)
     except OSError as err:
         raise PassFailed("Evidence could not be written: %s" % err)
     new_sessions = {}
@@ -493,15 +570,26 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     _land(ledger, landed)
     not_held = _did_it_hold(ledger, new_sessions, starts, record)
     drafted = _draft_all(ledger, judge, rules)
+    backfill = None
+    if first:
+        this_week = start + scoreboards.BACKFILL_WEEKS * scoreboards.WEEK
+        rounds, tickets = _count_rounds(judge, history, start, this_week)
+        backfill = {"from": start.date().isoformat(), "count_rounds_calls": tickets,
+                    "judge_calls": sum(starts[c.session] < this_week for c in to_judge)}
 
     coverage = {"read": {r.kind: len(r.sessions) for r in readings},
                 "skipped": sum(r.skipped for r in readings),
                 "unreadable": sum(r.unreadable for r in readings),
                 "candidates": len(found), "not_judged": not_judged, "carried": len(carried),
                 "lost": lost,
-                "signals": dict(collections.Counter(c.signal for c in found))}
+                "signals": dict(collections.Counter(c.signal for c in found)),
+                "backfill": backfill}
+    # The first Pass counts no ticket from before its baseline began.
     board.add([s.start for s in read_sessions], [starts[r] for r in real if r in starts],
-              landed, since)
+              [c for c in landed if not first or c.at >= start], since)
+    if first:
+        board.backfill([start.date() + i * scoreboards.WEEK
+                        for i in range(scoreboards.BACKFILL_WEEKS)], rounds)
     title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held,
                               tracker.short_ref, board)
 

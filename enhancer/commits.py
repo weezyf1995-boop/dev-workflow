@@ -1,12 +1,15 @@
 """Commit history: commits on the main branch of each local repository on a
 private list, read with git and never written.
 
-One operation in this ticket:
+Two operations:
   fixed_line_commits(since) -> [Commit]   the commits on each main branch
       since that time (all of them when since is None) whose message carries
       any of the fixed commit lines (FIXED_LINES), oldest first. The time is
       the committer date, which a fast-forward landing keeps from the build,
       so a Pass looking for landed fixes passes None.
+  all_messages(start, end) -> [Message]   for the first Pass's backfill: every
+      commit on each main branch whose committer date falls in [start, end),
+      with its whole message, oldest first.
   names() -> the names of the repositories on the private list (folder names
       and origin repository names), which the privacy check refuses.
 An unreadable repository, or a list that cannot be read, raises
@@ -34,6 +37,8 @@ TIMEOUT = 120
 # at is the committer time (when the commit landed on main), timezone-aware;
 # lines is {fixed line name: value}.
 Commit = namedtuple("Commit", "sha at lines")
+# message is the commit's whole message. It is private when its repository is.
+Message = namedtuple("Message", "sha at message")
 
 
 class CommitHistoryError(Exception):
@@ -106,30 +111,44 @@ class GitHistory:
                 return ref
         raise CommitHistoryError("%s has no main branch" % self._what(repo))
 
+    def _log(self, repo, since=None):
+        """Every commit on the main branch of one repository, as Messages,
+        newest first. Raises CommitHistoryError naming it only by number."""
+        try:
+            if not os.path.isdir(repo):
+                raise CommitHistoryError("%s could not be read" % self._what(repo))
+            args = ["log", "-z", self._main(repo), "--format=%H %cI%n%B"]
+            if since is not None:
+                args.append("--since=%s" % since.isoformat())
+            out = _git(repo, *args)
+        except (OSError, subprocess.TimeoutExpired):
+            raise CommitHistoryError("%s could not be read" % self._what(repo))
+        if out.returncode != 0:
+            raise CommitHistoryError("%s could not be read" % self._what(repo))
+        found = []
+        try:
+            for record in out.stdout.split("\0"):
+                if not record.strip():
+                    continue
+                head, _, message = record.partition("\n")
+                sha, at = head.split(" ")
+                found.append(Message(sha, datetime.datetime.fromisoformat(at), message))
+        except ValueError:
+            raise CommitHistoryError("%s gave a log that could not be parsed"
+                                     % self._what(repo))
+        return found
+
     def fixed_line_commits(self, since):
         found = []
         for repo in self.repos:
-            try:
-                if not os.path.isdir(repo):
-                    raise CommitHistoryError("%s could not be read" % self._what(repo))
-                args = ["log", "-z", self._main(repo), "--format=%H %cI%n%B"]
-                if since is not None:
-                    args.append("--since=%s" % since.isoformat())
-                out = _git(repo, *args)
-            except (OSError, subprocess.TimeoutExpired):
-                raise CommitHistoryError("%s could not be read" % self._what(repo))
-            if out.returncode != 0:
-                raise CommitHistoryError("%s could not be read" % self._what(repo))
-            try:
-                for record in out.stdout.split("\0"):
-                    if not record.strip():
-                        continue
-                    head, _, message = record.partition("\n")
-                    sha, at = head.split(" ")
-                    lines = fixed_lines(message)
-                    if lines:
-                        found.append(Commit(sha, datetime.datetime.fromisoformat(at), lines))
-            except ValueError:
-                raise CommitHistoryError("%s gave a log that could not be parsed"
-                                         % self._what(repo))
+            for commit in self._log(repo, since):
+                lines = fixed_lines(commit.message)
+                if lines:
+                    found.append(Commit(commit.sha, commit.at, lines))
         return sorted(found, key=lambda c: c.at)
+
+    def all_messages(self, start, end):
+        found = []
+        for repo in self.repos:
+            found += [m for m in self._log(repo, start) if start <= m.at < end]
+        return sorted(found, key=lambda m: m.at)
