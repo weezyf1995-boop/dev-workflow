@@ -2,8 +2,10 @@
 
 The VPS Session source's contract from raw transcript records to normalised
 turns; the privacy check's boundaries; the real Judge's prompts, reply parsing
-and CLI route, with a stand-in `claude` on PATH so no model is called; and the
-command line, including a dry run that writes the issue to a file.
+and CLI route, with a stand-in `claude` on PATH so no model is called; the
+rules read from the repository and checks/27-size-budget.sh, run on a small
+root; and the command line, including a dry run that writes the issue to a
+file.
 
 Every session, command and message here is invented.
 """
@@ -12,6 +14,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,10 +28,11 @@ sys.path.insert(0, HERE)
 from enhancer import candidates  # noqa: E402
 from enhancer import judge as judges  # noqa: E402
 from enhancer import privacy  # noqa: E402
+from enhancer import rules as repo_rules  # noqa: E402
 from enhancer import run as cli  # noqa: E402
 from enhancer import sessions  # noqa: E402
-from test_enhancer_pass import (NOW, WAIT_BLOCK, blocked_session, denial,  # noqa: E402
-                                subagent_records, trust_the_judge)
+from test_enhancer_pass import (NOW, WAIT_BLOCK, WORKFLOW_TEXT, blocked_session,  # noqa: E402
+                                denial, invented_repo, subagent_records, trust_the_judge)
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -36,9 +40,11 @@ args = sys.argv[1:]
 prompt = args[args.index("-p") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "cwd": os.getcwd()}) + "\n")
-if '"rung"' in prompt:
+if '"covered"' in prompt:
+    reply = {"covered": False}
+elif '"rung"' in prompt:
     reply = {"rung": "check or lint rule", "change": "Add a check for shell waits.",
-             "proof": "The check's own test.", "removal": "", "no_proof": False}
+             "proof": "The check's own test.", "removal": "", "adds": 0, "no_proof": False}
 else:
     reply = {"verdict": "real", "description": "Waited in the shell.",
              "signature": "waited in the shell", "scope": "cross-repo", "costly": False}
@@ -278,11 +284,45 @@ class RealJudgeTests(TempTestCase):
 
     def test_proposal_replies_parse_and_no_proof_is_none(self):
         self.assertEqual(judges.parse_proposal('{"rung": "note", "change": "c", "proof": "p", '
-                                               '"removal": ""}'),
-                         judges.Proposal("note", "c", "p", ""))
+                                               '"removal": "r", "adds": 40}'),
+                         judges.Proposal("note", "c", "p", "r", 40))
         self.assertIsNone(judges.parse_proposal('{"no_proof": true}'))
-        with self.assertRaises(judges.JudgeError):
-            judges.parse_proposal('{"rung": "a wiki page", "change": "c", "proof": "p"}')
+        for bad in ('{"rung": "a wiki page", "change": "c", "proof": "p", "adds": 0}',
+                    '{"rung": "note", "change": "c", "proof": "p", "removal": ""}',
+                    '{"rung": "note", "change": "c", "proof": "p", "adds": -3}',
+                    '{"rung": "note", "change": "c", "proof": "p", "adds": "40"}',
+                    '{"rung": "note", "change": "c", "proof": "p", "adds": true}'):
+            with self.subTest(bad=bad), self.assertRaises(judges.JudgeError):
+                judges.parse_proposal(bad)
+
+    def test_match_replies_parse_and_bad_ones_raise(self):
+        self.assertIsNone(judges.parse_match('{"covered": false}'))
+        self.assertEqual(judges.parse_match('{"covered": true, "rule": "the waiting bullet", '
+                                            '"rung": "note"}'),
+                         judges.Covering("the waiting bullet", "note"))
+        for bad in ('{"rule": "r", "rung": "note"}', '{"covered": true, "rung": "note"}',
+                    '{"covered": true, "rule": "r", "rung": "a wiki page"}'):
+            with self.subTest(bad=bad), self.assertRaises(judges.JudgeError):
+                judges.parse_match(bad)
+
+    def test_match_prompt_carries_the_workflow_the_skills_and_the_checks(self):
+        rules = repo_rules.load(invented_repo(os.path.join(self.root, "repo")))
+        prompt = judges.match_prompt(self.lesson(), rules)
+        for part in (WORKFLOW_TEXT, "The skill sample-skill:", "Write the test first.",
+                     "The checks: 10-sample.sh", "waited in the shell", '"covered"'):
+            self.assertIn(part, prompt)
+
+    def test_draft_prompt_names_the_covering_rule_and_asks_again_for_a_removal(self):
+        covering = judges.Covering("the waiting bullet", "note")
+        first = judges.draft_prompt(self.lesson(), covering, None)
+        self.assertIn("the waiting bullet (Rung: note)", first)
+        self.assertIn('"adds"', first)
+        self.assertNotIn(judges.AGAIN, first)
+        self.assertIn(judges.AGAIN, judges.draft_prompt(self.lesson(), None, None, True))
+
+    def lesson(self):
+        return {"id": "L-0001", "signature": "waited in the shell",
+                "description": "Waited in the shell.", "passes_seen": [{"pass": "P", "sessions": 2}]}
 
     def test_cli_route_uses_the_pinned_model_and_no_tools_from_the_temp_dir(self):
         log = self.fake_claude()
@@ -296,6 +336,72 @@ class RealJudgeTests(TempTestCase):
         self.assertEqual(args[args.index("--tools") + 1], "")
         self.assertIn("--no-session-persistence", args)
         self.assertTrue(sessions.under(call["cwd"], tempfile.gettempdir()))
+
+
+class RulesTests(TempTestCase):
+    def test_load_reads_the_workflow_its_size_the_budget_skills_and_checks(self):
+        repo = invented_repo(os.path.join(self.root, "repo"), budget=500)
+        rules = repo_rules.load(repo)
+        self.assertEqual(rules, repo_rules.Rules(
+            WORKFLOW_TEXT, len(WORKFLOW_TEXT.encode()), 500,
+            {"sample-skill": "# Sample skill\n\nWrite the test first.\n"}, ["10-sample.sh"]))
+
+    def test_a_budget_that_is_not_a_number_is_refused(self):
+        repo = invented_repo(os.path.join(self.root, "repo"))
+        for text in ("", "about 40 KB", "-5", "3.5"):
+            with self.subTest(text=text):
+                with open(os.path.join(repo, repo_rules.BUDGET_FILE), "w") as f:
+                    f.write(text)
+                with self.assertRaises(ValueError):
+                    repo_rules.load(repo)
+
+
+class SizeBudgetCheckTests(TempTestCase):
+    """checks/27-size-budget.sh, run on a small root through its process boundary."""
+
+    def run_check(self, size, budget):
+        root = os.path.join(self.root, "root")
+        os.makedirs(os.path.join(root, "workflow"), exist_ok=True)
+        with open(os.path.join(root, repo_rules.WORKFLOW_FILE), "w") as f:
+            f.write("x" * size)
+        if budget is not None:
+            with open(os.path.join(root, repo_rules.BUDGET_FILE), "w") as f:
+                f.write("%s\n" % budget)
+        env = dict(os.environ, REPO_ROOT=root)
+        return subprocess.run(["bash", os.path.join(REPO, "checks", "27-size-budget.sh")],
+                              env=env, capture_output=True, text=True)
+
+    def test_a_workflow_file_at_the_number_passes(self):
+        result = self.run_check(1000, 1000)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_workflow_file_one_byte_over_the_number_fails(self):
+        result = self.run_check(1001, 1000)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("over its size budget of 1000 by 1", result.stdout)
+
+    def test_a_number_with_leading_zeros_is_decimal_here_and_in_the_pass(self):
+        for size, ok in ((8, True), (9, False)):
+            with self.subTest(size=size):
+                result = self.run_check(size, "08")
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        self.assertIn("over its size budget of 8 by 1", result.stdout)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(repo_rules.load(invented_repo(os.path.join(self.root, "repo"),
+                                                       budget="08")).budget, 8)
+
+    def test_a_missing_number_fails_with_one_line_and_no_shell_error(self):
+        result = self.run_check(10, None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "%s: missing\n" % repo_rules.BUDGET_FILE)
+        self.assertEqual(result.stderr, "")
+
+    def test_a_missing_or_garbled_number_fails(self):
+        for budget in (None, "", "forty", "1000 bytes"):
+            with self.subTest(budget=budget):
+                if budget is None and os.path.exists(os.path.join(self.root, "root")):
+                    shutil.rmtree(os.path.join(self.root, "root"))
+                self.assertNotEqual(self.run_check(10, budget).returncode, 0)
 
 
 class CommandLineTests(TempTestCase):

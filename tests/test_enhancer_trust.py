@@ -157,7 +157,10 @@ class VaryingJudge:
             return REAL
         return NONE
 
-    def draft(self, lesson, covering_rule, earlier_rung):
+    def match(self, lesson, rules):
+        raise AssertionError("the measure never matches")
+
+    def draft(self, lesson, covering, earlier_rung, need_removal=False):
         raise AssertionError("the measure never drafts")
 
 

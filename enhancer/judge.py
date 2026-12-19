@@ -1,11 +1,16 @@
 """The Judge: the Enhancer's one model-calling part.
 
-Two operations in this ticket:
+Three operations so far:
   judge(candidate, known) -> Verdict      known is [(signature, description)]
-  draft(lesson, covering_rule, earlier_rung) -> Proposal, or None when no
-      proof can be written
+  match(lesson, rules) -> Covering, or None when no existing rule covers the
+      Lesson; rules is the workflow file, the skills and the list of checks
+      (enhancer/rules.py)
+  draft(lesson, covering, earlier_rung, need_removal=False) -> Proposal, or
+      None when no proof can be written; covering is match's answer.
+      need_removal is set when the Pass asks once more because the change
+      would take the workflow file over its size budget and names no removal.
 A failed call raises JudgeError. A Pass counts a Candidate whose judge call
-fails as not judged; a failed draft fails the Pass.
+fails as not judged; a failed match or draft fails the Pass.
 
 ClaudeJudge is the real Judge. It asks the Claude Code CLI in headless print
 mode, the same route evals/run.py takes, with no tools and no saved session,
@@ -35,9 +40,27 @@ VERDICTS = ("real", "harness", "none")
 SCOPES = ("cross-repo", "project-specific")
 # The four Rungs, highest first.
 RUNGS = ("check or lint rule", "eval case or test", "changeable-software invariant", "note")
+# The proof each Rung needs, in fixed words. Every Proposal also needs a full
+# routing eval run with no Regression.
+PROOF_FOR_RUNG = {
+    "check or lint rule": "a check or lint rule needs its own test",
+    "eval case or test": "an eval case or test is its own proof",
+    "changeable-software invariant": "an invariant needs a new routing eval case that fails "
+                                     "before the change and passes after",
+    "note": "a note or skill edit needs a new routing eval case that fails before the change "
+            "and passes after",
+}
 
 Verdict = namedtuple("Verdict", "verdict description signature scope costly")
-Proposal = namedtuple("Proposal", "rung change proof removal")
+# adds: the bytes the change adds to the workflow file, 0 when it adds none.
+Proposal = namedtuple("Proposal", "rung change proof removal adds", defaults=(0,))
+# An existing rule that covers a Lesson: the rule in fresh words, and its Rung.
+Covering = namedtuple("Covering", "rule rung")
+
+
+def higher(rung, than):
+    """Whether rung sits above than (None is below every Rung)."""
+    return than is None or RUNGS.index(rung) < RUNGS.index(than)
 
 
 class JudgeError(Exception):
@@ -86,6 +109,29 @@ Reply with one JSON object and nothing else:
 {{"verdict": "real|harness|none", "description": "one sentence", "signature": "...", \
 "scope": "cross-repo|project-specific", "costly": false}}"""
 
+MATCH_PROMPT = """You check whether a shared development workflow already has a rule for a \
+recurring mistake made by AI coding agents. The workflow is a workflow file every agent \
+reads, skills, and checks run by the repository's check command.
+
+The Lesson: {signature}. {description}
+
+A rule covers the Lesson when it already tells agents not to make this mistake, or a \
+check already catches it. Name the one rule that covers it most directly, in a few words \
+of your own (where it sits and what it says), and the Rung it sits on, one of: {rungs}. \
+A passage in the workflow file is a note; a passage in a skill is a note unless the skill \
+calls it an invariant; a check script is a check or lint rule. {privacy}
+
+The workflow file:
+<<<
+{workflow}
+>>>
+{skills}
+The checks: {checks}
+
+Reply with one JSON object and nothing else:
+{{"covered": true, "rule": "the rule in a few words", "rung": "one of the four Rungs"}} \
+or {{"covered": false}}"""
+
 DRAFT_PROMPT = """You draft a Proposal for a recurring mistake made by AI coding agents that \
 work to a shared development workflow (a workflow file every agent reads, skills, and \
 checks run by the repository's check command).
@@ -102,13 +148,18 @@ higher than that one.
 Name the proof the change must pass: a check or lint rule needs its own test; an eval \
 case or test is its own proof; an invariant or a note needs a new routing eval case that \
 fails before the change and passes after. If no proof can be written, say so.
-If the change adds to the workflow file, name what it removes or shortens there. \
-{privacy}
+The workflow file has a size budget in bytes and stands close to it. Say how many bytes \
+the change adds to the workflow file (0 if it adds none). If it adds any, name what it \
+removes or shortens there. {again}{privacy}
 
 Reply with one JSON object and nothing else:
 {{"rung": "one of the four Rungs", "change": "the change in one or two sentences", \
 "proof": "the proof in one sentence", "removal": "what it removes, or empty", \
-"no_proof": false}}"""
+"adds": 0, "no_proof": false}}"""
+
+AGAIN = ("Your last draft added to the workflow file and named no removal, which would take \
+it over its size budget. Name what the change removes or shortens in the workflow file, \
+or add nothing to it. ")
 
 
 # What happened, by the Candidate's signal.
@@ -128,11 +179,20 @@ def judge_prompt(candidate, known):
                                after=candidate.after or "(none)")
 
 
-def draft_prompt(lesson, covering_rule, earlier_rung):
+def match_prompt(lesson, rules):
+    skills = "".join("The skill %s:\n<<<\n%s\n>>>\n" % (name, text)
+                     for name, text in sorted(rules.skills.items()))
+    return MATCH_PROMPT.format(signature=lesson["signature"], description=lesson["description"],
+                               rungs="; ".join(RUNGS), privacy=PRIVACY, workflow=rules.workflow,
+                               skills=skills, checks=", ".join(rules.checks) or "(none)")
+
+
+def draft_prompt(lesson, covering, earlier_rung, need_removal=False):
+    rule = "%s (Rung: %s)" % covering if covering else "none"
     return DRAFT_PROMPT.format(signature=lesson["signature"], description=lesson["description"],
-                               sessions=sessions_of(lesson), covering=covering_rule or "none",
+                               sessions=sessions_of(lesson), covering=rule,
                                earlier=earlier_rung or "none", rungs="; ".join(RUNGS),
-                               privacy=PRIVACY)
+                               again=AGAIN if need_removal else "", privacy=PRIVACY)
 
 
 def reply_object(reply):
@@ -169,15 +229,33 @@ def parse_verdict(reply):
                    data.get("costly") is True)
 
 
+def rung_field(data):
+    rung = data.get("rung")
+    if rung not in RUNGS:
+        raise JudgeError("rung %r is not one of the four Rungs" % (rung,))
+    return rung
+
+
+def parse_match(reply):
+    data = reply_object(reply)
+    covered = data.get("covered")
+    if covered is False:
+        return None
+    if covered is not True:
+        raise JudgeError("reply has no covered true or false")
+    return Covering(text_field(data, "rule"), rung_field(data))
+
+
 def parse_proposal(reply):
     data = reply_object(reply)
     if data.get("no_proof") is True:
         return None
-    rung = data.get("rung")
-    if rung not in RUNGS:
-        raise JudgeError("rung %r is not one of the four Rungs" % (rung,))
+    rung = rung_field(data)
+    adds = data.get("adds")
+    if type(adds) is not int or adds < 0:
+        raise JudgeError("adds %r is not a count of bytes" % (adds,))
     return Proposal(rung, text_field(data, "change"), text_field(data, "proof"),
-                    text_field(data, "removal", required=False))
+                    text_field(data, "removal", required=False), adds)
 
 
 KEEP_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_")
@@ -225,5 +303,9 @@ class ClaudeJudge:
     def judge(self, candidate, known):
         return parse_verdict(self.ask(judge_prompt(candidate, known)))
 
-    def draft(self, lesson, covering_rule, earlier_rung):
-        return parse_proposal(self.ask(draft_prompt(lesson, covering_rule, earlier_rung)))
+    def match(self, lesson, rules):
+        return parse_match(self.ask(match_prompt(lesson, rules)))
+
+    def draft(self, lesson, covering, earlier_rung, need_removal=False):
+        return parse_proposal(self.ask(draft_prompt(lesson, covering, earlier_rung,
+                                                    need_removal)))

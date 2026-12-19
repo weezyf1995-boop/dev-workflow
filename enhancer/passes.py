@@ -1,8 +1,9 @@
 """The Pass: one run of the Enhancer, the one deep module.
 
-run_pass(sources, judge, tracker, store, now) is handed its collaborators (a
-list of Session sources, a Judge and a Tracker), a clock reading and the path
-of the private store, and runs the whole pipeline:
+run_pass(sources, judge, tracker, store, now, repo=REPO) is handed its
+collaborators (a list of Session sources, a Judge and a Tracker), a clock
+reading, the path of the private store and the repository whose rules it
+reads (enhancer/rules.py), and runs the whole pipeline:
 
   confirm the trust gate (the Judge's result in the private store, made on
   the pinned model and effort, clears both Bars); read the sessions that
@@ -11,8 +12,10 @@ of the private store, and runs the whole pipeline:
   judge; judge at most JUDGE_CAP of them (writing Evidence for every one,
   judged or not, as it goes); record the real ones in the Lesson ledger
   under their signatures, counting each session once per signature across
-  Passes (a carried Candidate's session may already be counted); draft a
-  Proposal for each cross-repo Lesson that has none; write the issue; run
+  Passes (a carried Candidate's session may already be counted); for each
+  cross-repo Lesson that has no Proposal, ask the Judge for the rule that
+  already covers it and then for a Proposal (_draft_all says how a Lesson
+  becomes Debt instead); write the issue; run
   the privacy check; post; and only after a successful post,
   save the Lesson ledger and the Pass record.
 
@@ -32,14 +35,16 @@ import os
 from enhancer import candidates as filters
 from enhancer import ledger as ledgers
 from enhancer import privacy
+from enhancer import rules as repo_rules
 from enhancer import sessions
 from enhancer import trust
-from enhancer.judge import JUDGE_EFFORT, JUDGE_MODEL, JudgeError
+from enhancer.judge import JUDGE_EFFORT, JUDGE_MODEL, PROOF_FOR_RUNG, RUNGS, JudgeError, higher
 from enhancer.tracker import TrackerError
 
 JUDGE_CAP = 150
 CORRECTION_KEY = "correction"  # how a Harness fault found by a correction is grouped
-ROUTING_PROOF = "Every Proposal also needs a full routing eval run with no Regression."
+ROUTING_PROOF = "a full routing eval run with no Regression, as every Proposal needs"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 Report = collections.namedtuple("Report", "pass_id issue coverage proposals")
 
@@ -203,22 +208,60 @@ def _judge_all(found, judge, known, evidence):
     return findings, harness, not_judged
 
 
-def _draft_all(ledger, judge):
+def _one_line(err):
+    lines = str(err).strip().splitlines()
+    return lines[0] if lines else type(err).__name__
+
+
+def _over_budget(proposal, rules):
+    return proposal.adds > 0 and rules.size + proposal.adds > rules.budget
+
+
+def _draft(judge, entry, covering, need_removal=False):
+    """One draft call. A Proposal must sit on a Rung above the covering rule's
+    and the earlier fix's; one that does not is a failed draft."""
+    try:
+        proposal = judge.draft(entry, covering, entry["fix_rung"], need_removal=need_removal)
+        below = [r for r in (covering and covering.rung, entry["fix_rung"]) if r]
+        if proposal is not None and not all(higher(proposal.rung, r) for r in below):
+            raise JudgeError("Rung %s is not above %s" % (proposal.rung, " or ".join(below)))
+    except Exception as err:
+        raise PassFailed("the draft for %s failed: %s" % (entry["id"], _one_line(err)))
+    return proposal
+
+
+def _draft_all(ledger, judge, rules):
+    """Ask the Judge which existing rule covers each Lesson to draft, then
+    for its Proposal. A Lesson becomes Debt, with its reason, when the rule
+    or earlier fix already sits on the top Rung, when no proof can be written,
+    or when a Proposal that takes the workflow file over its size budget
+    names no removal even when asked once more. A failed match or draft fails
+    the Pass."""
     drafted = []
     for entry in ledger.to_draft():
         try:
-            proposal = judge.draft(entry, entry["covering_rule"], entry["fix_rung"])
+            covering = judge.match(entry, rules)
         except Exception as err:
-            raise PassFailed("the draft for %s failed: %s" % (entry["id"], err))
+            raise PassFailed("the match for %s failed: %s" % (entry["id"], _one_line(err)))
+        entry["covering_rule"] = covering.rule if covering else None
+        if RUNGS[0] in (covering and covering.rung, entry["fix_rung"]):
+            ledger.make_debt(entry, ledgers.NO_HIGHER_RUNG)
+            continue
+        proposal = _draft(judge, entry, covering)
+        if proposal is not None and _over_budget(proposal, rules) and not proposal.removal:
+            proposal = _draft(judge, entry, covering, need_removal=True)
+            if proposal is not None and _over_budget(proposal, rules) and not proposal.removal:
+                ledger.make_debt(entry, ledgers.NO_REMOVAL)
+                continue
         if proposal is None:
-            entry["status"] = ledgers.DEBT
-        else:
-            entry["status"] = ledgers.PROPOSED
-            drafted.append((entry, proposal))
+            ledger.make_debt(entry, ledgers.NO_PROOF)
+            continue
+        entry["status"] = ledgers.PROPOSED
+        drafted.append((entry, proposal, covering))
     return drafted
 
 
-def _issue_text(pass_id, now, drafted, harness, ledger, coverage):
+def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules):
     lines = ["Enhancer Pass %s, run %s." % (pass_id, now.strftime("%Y-%m-%d %H:%M UTC")),
              "",
              "Rule on each Proposal through triage: an approved Proposal becomes its own "
@@ -226,12 +269,19 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage):
              "", "## New Proposals", ""]
     if not drafted:
         lines += ["None this Pass.", ""]
-    for entry, proposal in drafted:
+    for entry, proposal, covering in drafted:
         lines += ["### %s: %s" % (entry["id"], entry["description"]), "",
                   "- Sessions: %d" % ledgers.sessions_of(entry),
-                  "- Rung: %s" % proposal.rung,
-                  "- Change: %s" % proposal.change,
-                  "- Proof: %s %s" % (proposal.proof, ROUTING_PROOF)]
+                  "- Rung: %s" % proposal.rung]
+        if covering:
+            lines.append("- Moves up from the %s that covers it now: %s"
+                         % (covering.rung, covering.rule))
+        lines += ["- Change: %s" % proposal.change,
+                  "- Proof: %s (%s)" % (proposal.proof, PROOF_FOR_RUNG[proposal.rung]),
+                  "- Also: %s." % ROUTING_PROOF]
+        if proposal.adds:
+            lines.append("- Workflow file: adds about %d bytes; %d bytes, size budget %d"
+                         % (proposal.adds, rules.size, rules.budget))
         if proposal.removal:
             lines.append("- Removes: %s" % proposal.removal)
         lines.append("")
@@ -241,7 +291,10 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage):
                and e["status"] != ledgers.SEEN]
     debt = [e for e in ledger.lessons if e["status"] == ledgers.DEBT]
     lines += ["", "## Project-specific Lessons", "", "%d" % len(project), "", "## Debt", ""]
-    lines += ["- %s: %s" % (e["id"], e["description"]) for e in debt] or ["None."]
+    lines += ["- %s: %s%s" % (e["id"], e["description"],
+                              " Debt because %s." % e["debt_reason"]
+                              if e.get("debt_reason") else "")
+              for e in debt] or ["None."]
     lines += ["", "## Coverage", ""]
     lines += ["- Sessions read: %s" % ", ".join("%s %d" % kv for kv in coverage["read"].items()),
               "- Sessions skipped (working folder under the temp directory): %d"
@@ -261,7 +314,7 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage):
     return "Enhancer Pass %s" % now.strftime("%Y-%m-%d"), "\n".join(lines) + "\n"
 
 
-def run_pass(sources, judge, tracker, store, now):
+def run_pass(sources, judge, tracker, store, now, repo=REPO):
     now = now.astimezone(datetime.timezone.utc)
     pass_id = now.strftime("P-%Y%m%dT%H%M%SZ")
     ledger_path, record_path, evidence_folder = _store_paths(store)
@@ -274,6 +327,10 @@ def run_pass(sources, judge, tracker, store, now):
     except (OSError, ValueError, KeyError) as err:
         raise PassFailed("the private store could not be read: %s" % err)
     since = _last_run(record)
+    try:
+        rules = repo_rules.load(repo)
+    except (OSError, ValueError) as err:
+        raise PassFailed("the workflow's rules could not be read: %s" % err)
 
     try:
         carried, folders, lost = _carried(evidence_folder, record)
@@ -294,7 +351,7 @@ def run_pass(sources, judge, tracker, store, now):
     for signature, f in findings.items():
         new = [s for s in f["sessions"] if signature not in counted.get(s, ())]
         ledger.record(pass_id, signature, f["description"], f["scope"], f["costly"], len(new))
-    drafted = _draft_all(ledger, judge)
+    drafted = _draft_all(ledger, judge, rules)
 
     coverage = {"read": {r.kind: len(r.sessions) for r in readings},
                 "skipped": sum(r.skipped for r in readings),
@@ -302,7 +359,7 @@ def run_pass(sources, judge, tracker, store, now):
                 "candidates": len(found), "not_judged": not_judged, "carried": len(carried),
                 "lost": lost,
                 "signals": dict(collections.Counter(c.signal for c in found))}
-    title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage)
+    title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules)
 
     excerpts = [text for c in found for text in (c.before, c.event, c.after)]
     # Carried Candidates' folders too: their sessions were read by an earlier Pass.
@@ -315,10 +372,10 @@ def run_pass(sources, judge, tracker, store, now):
     except TrackerError as err:
         raise PassFailed("the post failed: %s" % err)
 
-    for entry, _ in drafted:
+    for entry, _, _ in drafted:
         entry["pass_issue"] = issue
     ledger.save(ledger_path)
     record.append({"id": pass_id, "run_at": now.isoformat(), "issue": issue,
                    "coverage": coverage})
     ledgers.write_json(record_path, {"passes": record})
-    return Report(pass_id, issue, coverage, [e["id"] for e, _ in drafted])
+    return Report(pass_id, issue, coverage, [e["id"] for e, _, _ in drafted])

@@ -22,7 +22,9 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 
 from enhancer import judge as judges  # noqa: E402
+from enhancer import ledger as ledgers  # noqa: E402
 from enhancer import passes  # noqa: E402
+from enhancer import rules as repo_rules  # noqa: E402
 from enhancer import sessions  # noqa: E402
 from enhancer import trust  # noqa: E402
 
@@ -122,17 +124,41 @@ def trust_the_judge(store, **fields):
         json.dump(result, f)
 
 
+# An invented repository: its workflow file sits exactly at its size budget.
+WORKFLOW_TEXT = "# Workflow\n\nPoll with an until-loop; never sleep and then poll.\n"
+
+
+def invented_repo(root, workflow=WORKFLOW_TEXT, budget=None):
+    files = {repo_rules.WORKFLOW_FILE: workflow,
+             repo_rules.BUDGET_FILE: "%s\n" % (len(workflow.encode()) if budget is None
+                                               else budget),
+             "skills/sample-skill/SKILL.md": "# Sample skill\n\nWrite the test first.\n",
+             "checks/10-sample.sh": "#!/usr/bin/env bash\nexit 0\n"}
+    for rel, text in files.items():
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    return root
+
+
 DEFAULT_DRAFT = object()
+COVERED = judges.Covering("the workflow's bullet on waiting in the shell", "note")
 
 
 class ScriptedJudge:
     """Fixed answers: a wait block is a real cross-repo mistake, a hook
-    timeout is a Harness fault, anything else is not a mistake."""
+    timeout is a Harness fault, anything else is not a mistake. No rule covers
+    a Lesson unless `covering` is given. `draft` is one answer for every
+    draft call, or a list of answers given in turn."""
 
-    def __init__(self, fail_judge_on=None, draft=DEFAULT_DRAFT):
+    def __init__(self, fail_judge_on=None, draft=DEFAULT_DRAFT, covering=None):
         self.fail_judge_on = fail_judge_on
         self.draft_answer = draft
+        self.covering = covering
         self.judged = []
+        self.matched = []
+        self.drafts = []
 
     def judge(self, candidate, known):
         self.judged.append(candidate)
@@ -152,7 +178,14 @@ class ScriptedJudge:
                                   "cross-repo", False)
         return judges.Verdict("none", "Not a mistake.", "", "cross-repo", False)
 
-    def draft(self, lesson, covering_rule, earlier_rung):
+    def match(self, lesson, rules):
+        self.matched.append((lesson["id"], rules))
+        return self.covering
+
+    def draft(self, lesson, covering, earlier_rung, need_removal=False):
+        self.drafts.append((lesson["id"], covering, earlier_rung, need_removal))
+        if isinstance(self.draft_answer, list):
+            return self.draft_answer[len(self.drafts) - 1]
         if self.draft_answer is not DEFAULT_DRAFT:
             return self.draft_answer
         return judges.Proposal("check or lint rule",
@@ -181,6 +214,7 @@ class PassTestCase(unittest.TestCase):
         os.makedirs(self.transcripts)
         self.addCleanup(shutil.rmtree, self.root)
         trust_the_judge(self.store)
+        self.repo = invented_repo(os.path.join(self.root, "repo"))
 
     def write_session(self, records, folder="proj"):
         path = os.path.join(self.transcripts, folder, "%s.jsonl" % uuid.uuid4())
@@ -194,7 +228,7 @@ class PassTestCase(unittest.TestCase):
         self.judge = judge or ScriptedJudge()
         self.tracker = tracker or StandInTracker()
         return passes.run_pass([sessions.VpsSessions(self.transcripts)], self.judge,
-                               self.tracker, self.store, now)
+                               self.tracker, self.store, now, repo=self.repo)
 
     def ledger(self):
         path = os.path.join(self.store, "ledger.json")
@@ -749,7 +783,8 @@ class LessonsAcrossPassesTests(PassTestCase):
         lessons = json.loads(raw)["lessons"]
         self.assertEqual(len(lessons), 2)
         fields = {"id", "signature", "description", "scope", "costly", "passes_seen",
-                  "covering_rule", "pass_issue", "ticket", "fix_rung", "fix_commit", "status"}
+                  "covering_rule", "pass_issue", "ticket", "fix_rung", "fix_commit", "status",
+                  "debt_reason"}
         for entry in lessons:
             self.assertEqual(set(entry), fields)
         for excerpt in ("make all", "build.log", "release notes", "changelog", "alpha",
@@ -834,6 +869,136 @@ class LessonsAcrossPassesTests(PassTestCase):
 
         self.assertEqual((report.coverage["carried"], report.coverage["lost"]), (0, 1))
         self.assertEqual(self.judge.judged, [])
+
+
+class ProposalTests(PassTestCase):
+    """Proposals as the spec draws them: the Judge's match finds a covering
+    rule, its draft returns the Rung, change, proof and any removal, and the
+    size budget holds the workflow file. The invented workflow file sits at
+    its budget, so any Proposal that adds to it must name a removal."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=30))
+
+    def section(self, body, heading):
+        start = body.index("## %s\n" % heading)
+        end = body.find("\n## ", start + 1)
+        return body[start:end if end >= 0 else None]
+
+    def test_a_proposal_shows_every_part_and_the_proof_its_rung_needs(self):
+        draft = judges.Proposal("note", "Say in the waiting bullet to poll, never sleep.",
+                                "A routing eval case where the agent must wait on a build.",
+                                "Shorten the relay paragraph by one sentence.", 60)
+        self.run_pass(judge=ScriptedJudge(draft=draft))
+
+        [(_, body)] = self.tracker.posts
+        proposal = self.section(body, "New Proposals")
+        for part in ("### L-0001: Slept in the shell and then polled",
+                     "- Sessions: 2", "- Rung: note",
+                     "- Change: Say in the waiting bullet to poll, never sleep.",
+                     "- Proof: A routing eval case where the agent must wait on a build. "
+                     "(a note or skill edit needs a new routing eval case that fails before "
+                     "the change and passes after)",
+                     "full routing eval run with no Regression",
+                     "- Removes: Shorten the relay paragraph by one sentence."):
+            self.assertIn(part, proposal)
+        self.assertEqual(len(self.judge.drafts), 1)
+
+    def test_the_proof_named_matches_the_rung(self):
+        for rung, needed in judges.PROOF_FOR_RUNG.items():
+            with self.subTest(rung):
+                shutil.rmtree(self.store)
+                trust_the_judge(self.store)
+                self.run_pass(judge=ScriptedJudge(draft=judges.Proposal(rung, "c.", "p.", "")))
+                [(_, body)] = self.tracker.posts
+                self.assertIn("- Rung: %s\n" % rung, body)
+                self.assertIn("- Proof: p. (%s)" % needed, body)
+                self.assertIn("full routing eval run with no Regression", body)
+
+    def test_match_reads_the_workflow_file_the_skills_and_the_checks(self):
+        self.run_pass()
+
+        [(lesson, rules)] = self.judge.matched
+        self.assertEqual(lesson, "L-0001")
+        self.assertEqual(rules.workflow, WORKFLOW_TEXT)
+        self.assertEqual(list(rules.skills), ["sample-skill"])
+        self.assertEqual(rules.checks, ["10-sample.sh"])
+
+    def test_a_covered_lesson_is_proposed_a_rung_higher_not_as_a_second_note(self):
+        self.run_pass(judge=ScriptedJudge(covering=COVERED))
+
+        [(_, covering, earlier, _)] = self.judge.drafts
+        self.assertEqual((covering, earlier), (COVERED, None))
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Rung: check or lint rule", body)
+        self.assertIn("- Moves up from the note that covers it now: the workflow's bullet on "
+                      "waiting in the shell", body)
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["status"], entry["covering_rule"]),
+                         ("proposed", COVERED.rule))
+
+    def test_a_lesson_covered_by_a_check_is_debt_with_no_draft(self):
+        covering = judges.Covering("the shell-wait check", "check or lint rule")
+        self.run_pass(judge=ScriptedJudge(covering=covering))
+
+        self.assertEqual(self.judge.drafts, [])
+        [(_, body)] = self.tracker.posts
+        self.assertIn("## New Proposals\n\nNone this Pass.", body)
+        self.assertIn("Debt because %s." % ledgers.NO_HIGHER_RUNG, self.section(body, "Debt"))
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["status"], entry["debt_reason"]), ("debt", ledgers.NO_HIGHER_RUNG))
+
+    def test_a_lesson_with_no_possible_proof_is_debt_listed_with_no_rung(self):
+        self.run_pass(judge=ScriptedJudge(draft=None))
+
+        [(_, body)] = self.tracker.posts
+        debt = self.section(body, "Debt")
+        self.assertIn("- L-0001: Slept in the shell and then polled, which a hook blocks. "
+                      "Debt because no proof can be written.", debt)
+        self.assertNotIn("Rung", debt.replace(ledgers.NO_HIGHER_RUNG, ""))
+        self.assertNotIn("L-0001", self.section(body, "New Proposals"))
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["status"], entry["debt_reason"]), ("debt", ledgers.NO_PROOF))
+
+    def test_a_draft_over_the_budget_with_no_removal_is_asked_once_more(self):
+        first = judges.Proposal("note", "Add a waiting bullet.", "A routing eval case.", "", 80)
+        second = first._replace(removal="Drop the second relay example.")
+        self.run_pass(judge=ScriptedJudge(draft=[first, second]))
+
+        self.assertEqual([d[3] for d in self.judge.drafts], [False, True])
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Removes: Drop the second relay example.", body)
+        size = len(WORKFLOW_TEXT.encode())
+        self.assertIn("- Workflow file: adds about 80 bytes; %d bytes, size budget %d"
+                      % (size, size), body)
+        self.assertEqual(self.ledger()["lessons"][0]["status"], "proposed")
+
+    def test_a_draft_that_still_names_no_removal_becomes_debt_with_that_reason(self):
+        first = judges.Proposal("note", "Add a waiting bullet.", "A routing eval case.", "", 80)
+        self.run_pass(judge=ScriptedJudge(draft=[first, first, first]))
+
+        self.assertEqual(len(self.judge.drafts), 2)
+        [(_, body)] = self.tracker.posts
+        self.assertIn("## New Proposals\n\nNone this Pass.", body)
+        self.assertIn("Debt because %s." % ledgers.NO_REMOVAL, self.section(body, "Debt"))
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["status"], entry["debt_reason"]), ("debt", ledgers.NO_REMOVAL))
+
+    def test_a_draft_that_fits_the_budget_needs_no_removal(self):
+        invented_repo(self.repo, budget=len(WORKFLOW_TEXT.encode()) + 100)
+        draft = judges.Proposal("note", "Add a waiting bullet.", "A routing eval case.", "", 80)
+        self.run_pass(judge=ScriptedJudge(draft=draft))
+
+        self.assertEqual(len(self.judge.drafts), 1)
+        self.assertEqual(self.ledger()["lessons"][0]["status"], "proposed")
+
+    def test_a_draft_that_adds_nothing_needs_no_removal(self):
+        self.run_pass(judge=ScriptedJudge(draft=judges.Proposal("eval case or test", "c.",
+                                                                "p.", "")))
+        self.assertEqual(len(self.judge.drafts), 1)
+        self.assertNotIn("Workflow file:", self.tracker.posts[0][1])
 
 
 class TrustGateTests(PassTestCase):
@@ -929,6 +1094,28 @@ class FailedPassTests(PassTestCase):
         judge.draft = broken
         self.assert_failed_cleanly(judge=judge, reason="draft for L-0001 failed")
 
+    def test_failed_match_fails_the_pass(self):
+        judge = ScriptedJudge()
+
+        def broken(*args):
+            raise judges.JudgeError("scripted failure\nsecond line")
+        judge.match = broken
+        message = self.assert_failed_cleanly(judge=judge, reason="match for L-0001 failed")
+        self.assertNotIn("\n", message)
+
+    def test_failed_second_draft_fails_the_pass(self):
+        first = judges.Proposal("note", "Add a bullet.", "A routing eval case.", "", 80)
+        judge = ScriptedJudge(draft=[first])
+        self.assert_failed_cleanly(judge=judge, reason="draft for L-0001 failed")
+
+    def test_a_draft_not_above_the_covering_rule_fails_the_pass(self):
+        judge = ScriptedJudge(covering=COVERED, draft=judges.Proposal("note", "c.", "p.", ""))
+        self.assert_failed_cleanly(judge=judge, reason="Rung note is not above note")
+
+    def test_rules_that_cannot_be_read_fail_the_pass(self):
+        os.remove(os.path.join(self.repo, repo_rules.BUDGET_FILE))
+        self.assert_failed_cleanly(reason="the workflow's rules could not be read")
+
     def test_unexpected_judge_error_fails_the_pass_cleanly(self):
         judge = ScriptedJudge()
 
@@ -958,6 +1145,25 @@ class FailedPassTests(PassTestCase):
                 message = self.assert_failed_cleanly(judge=ScriptedJudge(draft=draft),
                                                      reason=reason)
                 self.assertNotIn(change, message)
+
+    def test_every_judge_written_part_of_a_proposal_passes_the_privacy_check(self):
+        # Hostile invented names and paths in each field the Judge writes.
+        hostile = {"home path": ("/home/zorblax/secret-plans/notes.md",
+                                 "path under a home directory"),
+                   "tilde path": ("~/.config/zorblax/token.txt", "path under a home directory"),
+                   "folder": ("the Beta repository's build", "names a project folder"),
+                   "key": ("ghp_" + "Zq9" * 12, "shaped like a key or token")}
+        plain = judges.Proposal("check or lint rule", "Add a check.", "Its own test.", "", 0)
+        for field in ("change", "proof", "removal", "rule"):
+            for name, (text, reason) in hostile.items():
+                with self.subTest(field=field, name=name):
+                    if field == "rule":
+                        judge = ScriptedJudge(covering=judges.Covering(text, "note"),
+                                              draft=plain)
+                    else:
+                        judge = ScriptedJudge(draft=plain._replace(**{field: text}))
+                    message = self.assert_failed_cleanly(judge=judge, reason=reason)
+                    self.assertNotIn(text, message)
 
 
 if __name__ == "__main__":

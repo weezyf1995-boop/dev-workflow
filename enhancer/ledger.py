@@ -1,10 +1,12 @@
 """The Lesson ledger: one entry per signature, private, holding no transcript text.
 
 An entry: id, signature, description, scope, costly, passes_seen ([{"pass",
-"sessions"}], the distinct sessions it appeared in per Pass), covering_rule,
-pass_issue, ticket, fix_rung, fix_commit and status. A Pass reads each session
-once and does not count again a session an earlier Pass counted under the same
-signature (a Candidate it carried may come from one), so the per-Pass counts
+"sessions"}], the distinct sessions it appeared in per Pass), covering_rule
+(the Judge's words for the existing rule that covers it), pass_issue, ticket,
+fix_rung, fix_commit, status and debt_reason (one of DEBT_REASONS, set when
+it became Debt; an entry saved before the field existed has none). A Pass
+reads each session once and does not count again a session an earlier Pass
+counted under the same signature (a Candidate it carried may come from one), so the per-Pass counts
 add up to distinct sessions across every Pass. A Pass whose occurrences all
 came from sessions already counted still gets a row, with 0 sessions: the row
 is where that Pass's costly or cross-repo occurrence updates the entry, and it
@@ -14,7 +16,7 @@ signature; an entry is cross-repo once any occurrence is judged cross-repo, and
 a signature is a Lesson once it reaches LESSON_AT sessions or any occurrence
 is costly.
 
-Statuses this ticket moves between: seen (recorded, not yet a Lesson), open (a
+Statuses moved between so far: seen (recorded, not yet a Lesson), open (a
 Lesson with no Proposal yet), proposed and debt. The rest of the lifecycle in
 docs/show-me/48-model.md comes in later tickets.
 """
@@ -24,6 +26,11 @@ import os
 SEEN, OPEN, PROPOSED, DEBT = "seen", "open", "proposed", "debt"
 CROSS_REPO = "cross-repo"
 LESSON_AT = 2  # distinct sessions that make a signature a Lesson
+# Why a Lesson is Debt, in fixed words.
+NO_PROOF = "no proof can be written"
+NO_REMOVAL = "it adds to the workflow file past its size budget and names no removal"
+NO_HIGHER_RUNG = "the rule that covers it is already a check or lint rule, so no Rung is higher"
+DEBT_REASONS = (NO_PROOF, NO_REMOVAL, NO_HIGHER_RUNG)
 
 
 def sessions_of(entry):
@@ -63,7 +70,8 @@ class Ledger:
                      "description": description, "scope": scope, "costly": False,
                      "passes_seen": [],
                      "covering_rule": None, "pass_issue": None, "ticket": None,
-                     "fix_rung": None, "fix_commit": None, "status": SEEN}
+                     "fix_rung": None, "fix_commit": None, "status": SEEN,
+                     "debt_reason": None}
             self.lessons.append(entry)
         if scope == CROSS_REPO:
             entry["scope"] = CROSS_REPO
@@ -72,6 +80,11 @@ class Ledger:
         if entry["status"] == SEEN and (sessions_of(entry) >= LESSON_AT or entry["costly"]):
             entry["status"] = OPEN
         return entry
+
+    @staticmethod
+    def make_debt(entry, reason):
+        entry["status"] = DEBT
+        entry["debt_reason"] = reason
 
     def to_draft(self):
         """Cross-repo Lessons with no Proposal yet."""
