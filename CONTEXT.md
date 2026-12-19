@@ -79,3 +79,39 @@ _Avoid_: Metrics, dashboard, stats
 **Slip**:
 A Scoreboard number that got worse from one week to the next.
 _Avoid_: Regression, drop
+
+**Rung**:
+One of the four places a Lesson's fix can live, highest first: a check or lint rule, an eval case or test, a changeable-software invariant, a note.
+_Avoid_: Level, tier, layer
+
+**Debt**:
+A Lesson for which no proof of a fix can be written, listed for the user and never turned into a Proposal.
+_Avoid_: Backlog, unproven lesson
+
+**Judge**:
+The Enhancer's one model-calling part: it rules on each Candidate, finds any existing rule that covers a Lesson, and drafts the Proposal.
+_Avoid_: Classifier, grader, reviewer
+
+**Bar**:
+A minimum score the Judge must reach on the labelled set before a Pass is trusted. There are two: how many of its "real" verdicts are right, and how many known mistakes it finds.
+_Avoid_: Floor (a routing-eval term), threshold
+
+**Session source**:
+A supplier of sessions to a Pass in one normalised shape, one per place sessions are kept.
+_Avoid_: Reader, loader, feed
+
+**Tracker**:
+Where a Pass posts its issue and reads the user's rulings back.
+_Avoid_: Publisher, GitHub client
+
+**Commit history**:
+The Enhancer's view of ticket commits and their fixed lines across the repositories the workflow builds in.
+_Avoid_: Git log, repo reader
+
+**Lesson ledger**:
+The private record of every real mistake the Enhancer has seen, with its session counts and status. It holds no transcript text.
+_Avoid_: Database, lesson list, history
+
+**Evidence**:
+The private excerpts and Judge outputs behind a Pass, kept on the VPS for 90 days and never posted.
+_Avoid_: Logs, samples, data
