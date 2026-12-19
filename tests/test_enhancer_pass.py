@@ -1735,8 +1735,8 @@ class TrustGateTests(PassTestCase):
         self.assertRefused("effort low", "effort %s" % judges.JUDGE_EFFORT)
 
     def test_real_verdicts_under_their_bar_are_refused(self):
-        trust_the_judge(self.store, real_precision=0.69)
-        self.assertRefused("69% of its real verdicts", "Bar of 70%")
+        trust_the_judge(self.store, real_precision=0.59)
+        self.assertRefused("59% of its real verdicts", "Bar of 60%")
 
     def test_marked_mistakes_found_under_their_bar_are_refused(self):
         trust_the_judge(self.store, mistakes_found=0.49)

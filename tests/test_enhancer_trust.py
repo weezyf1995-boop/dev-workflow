@@ -70,11 +70,11 @@ class ScoringTests(unittest.TestCase):
                 trust.Score(0.8, 1.0, 10, 8, 4, 4, 0)]
         self.assertEqual(trust.worst(runs), (0.7, 0.5))
 
-    def test_the_bars_are_seventy_percent_and_half_and_both_are_required(self):
-        self.assertEqual((trust.REAL_PRECISION_BAR, trust.MISTAKES_FOUND_BAR), (0.70, 0.50))
-        self.assertEqual(trust.under_bars(0.70, 0.50), [])
-        self.assertEqual(len(trust.under_bars(0.69, 0.50)), 1)
-        self.assertEqual(len(trust.under_bars(0.70, 0.49)), 1)
+    def test_the_bars_are_sixty_percent_and_half_and_both_are_required(self):
+        self.assertEqual((trust.REAL_PRECISION_BAR, trust.MISTAKES_FOUND_BAR), (0.60, 0.50))
+        self.assertEqual(trust.under_bars(0.60, 0.50), [])
+        self.assertEqual(len(trust.under_bars(0.59, 0.50)), 1)
+        self.assertEqual(len(trust.under_bars(0.60, 0.49)), 1)
         self.assertEqual(len(trust.under_bars(0.0, 0.0)), 2)
 
 

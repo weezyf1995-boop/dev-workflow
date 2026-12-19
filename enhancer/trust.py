@@ -41,7 +41,9 @@ from enhancer import ledger as ledgers
 from enhancer import sessions
 from enhancer.judge import VERDICTS, JudgeError
 
-REAL_PRECISION_BAR = 0.70
+# Opened at 0.70; reset once to 0.60 by the user on 2026-12-19 (#58), after the
+# first real measure scored 63-65% with a worst run of 62%.
+REAL_PRECISION_BAR = 0.60
 MISTAKES_FOUND_BAR = 0.50
 RUNS = 3
 FORMAT = "enhancer judge measure 1"
