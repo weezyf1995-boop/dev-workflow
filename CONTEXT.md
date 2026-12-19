@@ -73,7 +73,7 @@ The change a Lesson asks for, with its evidence and the proof it must pass, wait
 _Avoid_: Suggestion, fix, patch
 
 **Scoreboard**:
-Three numbers per week: corrections and blocks per session, failed fix rounds per landed ticket, and tokens per landed ticket.
+Three numbers per week: corrections and blocks per session, fix rounds per landed ticket, and tokens per landed ticket.
 _Avoid_: Metrics, dashboard, stats
 
 **Slip**:
