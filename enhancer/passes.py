@@ -7,10 +7,12 @@ of the private store, and runs the whole pipeline:
   read the sessions that began since the last Pass; filter them to Candidates;
   put them in the Judge's order behind the Candidates the last Pass did not
   judge; judge at most JUDGE_CAP of them (writing Evidence for every one,
-  judged or not, as it goes); record the real ones in the
-  Lesson ledger; draft a Proposal for each cross-repo Lesson that has none;
-  write the issue; run the privacy check; post; and only after a successful
-  post, save the Lesson ledger and the Pass record.
+  judged or not, as it goes); record the real ones in the Lesson ledger
+  under their signatures, counting each session once per signature across
+  Passes (a carried Candidate's session may already be counted); draft a
+  Proposal for each cross-repo Lesson that has none; write the issue; run
+  the privacy check; post; and only after a successful post,
+  save the Lesson ledger and the Pass record.
 
 It returns a Report, or raises PassFailed with the reason. A failed Pass posts
 nothing and saves nothing except Evidence already written, so it can simply be
@@ -72,25 +74,52 @@ class _Evidence:
         os.makedirs(folder, exist_ok=True)
 
     @staticmethod
-    def not_judged(folder, pass_id):
-        """The Candidates a Pass did not judge, in its order, each with its
-        session's working folder; None when that Pass's Evidence is gone."""
+    def _lines(folder, pass_id):
         path = os.path.join(folder, pass_id + ".jsonl")
-        if not os.path.exists(path):
-            return None
-        found = []
         with open(path, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                data = json.loads(line)
-                if "verdict" in data["judge"]:
-                    continue
-                excerpt = data["excerpt"]
-                found.append((filters.Candidate(
-                    data["signal"], sessions.SessionRef(*data["session"]), data["position"],
-                    data["grouping_key"], excerpt["before"], excerpt["event"], excerpt["after"]),
-                    data["folder"]))
+            return [json.loads(line) for line in f if line.strip()]
+
+    @staticmethod
+    def not_judged(folder, pass_id):
+        """(The Candidates a Pass did not judge, in its order, each with its
+        session's working folder; how many it did not judge but cannot be
+        carried). None when that Pass's Evidence is gone. A line from before
+        Evidence recorded the folder cannot be carried, since its folder's
+        name could not be kept out of the issue; it counts as lost."""
+        if not os.path.exists(os.path.join(folder, pass_id + ".jsonl")):
+            return None
+        found, lost = [], 0
+        for data in _Evidence._lines(folder, pass_id):
+            if "verdict" in data["judge"]:
+                continue
+            if not data.get("folder"):
+                lost += 1
+                continue
+            excerpt = data["excerpt"]
+            found.append((filters.Candidate(
+                data["signal"], sessions.SessionRef(*data["session"]), data["position"],
+                data["grouping_key"], excerpt["before"], excerpt["event"], excerpt["after"]),
+                data["folder"]))
+        return found, lost
+
+    @staticmethod
+    def counted(folder, refs, pass_ids):
+        """{session ref: signatures} for the given sessions: the real verdicts
+        in the Evidence of the given Passes, so a Candidate carried from a
+        session already counted under a signature does not count it twice.
+        Only Passes in the Pass record count: a failed Pass saved no ledger
+        counts, so its verdicts must not hide a session."""
+        refs, found = set(refs), collections.defaultdict(set)
+        if not refs or not os.path.isdir(folder):
+            return found
+        for name in sorted(os.listdir(folder)):
+            pass_id, ext = os.path.splitext(name)
+            if ext != ".jsonl" or pass_id not in pass_ids:
+                continue
+            for data in _Evidence._lines(folder, pass_id):
+                ref = sessions.SessionRef(*data["session"])
+                if ref in refs and data["judge"].get("verdict") == "real":
+                    found[ref].add(data["judge"]["signature"])
         return found
 
     def write(self, candidate, verdict=None, error=None, not_judged=None):
@@ -117,7 +146,8 @@ def _carried(evidence_folder, record):
     found = _Evidence.not_judged(evidence_folder, record[-1]["id"])
     if found is None:
         return [], {}, record[-1]["coverage"].get("not_judged", 0)
-    return [c for c, _ in found], {c.session: folder for c, folder in found}, 0
+    pairs, lost = found
+    return [c for c, _ in pairs], {c.session: folder for c, folder in pairs}, lost
 
 
 def _judge_order(carried, fresh):
@@ -240,6 +270,7 @@ def run_pass(sources, judge, tracker, store, now):
 
     try:
         carried, folders, lost = _carried(evidence_folder, record)
+        counted = _Evidence.counted(evidence_folder, folders, {p["id"] for p in record})
     except (OSError, ValueError, KeyError, TypeError) as err:
         raise PassFailed("the last Pass's Evidence could not be read: %s" % err)
 
@@ -254,8 +285,8 @@ def run_pass(sources, judge, tracker, store, now):
     except OSError as err:
         raise PassFailed("Evidence could not be written: %s" % err)
     for signature, f in findings.items():
-        ledger.record(pass_id, signature, f["description"], f["scope"], f["costly"],
-                      len(f["sessions"]))
+        new = [s for s in f["sessions"] if signature not in counted.get(s, ())]
+        ledger.record(pass_id, signature, f["description"], f["scope"], f["costly"], len(new))
     drafted = _draft_all(ledger, judge)
 
     coverage = {"read": {r.kind: len(r.sessions) for r in readings},

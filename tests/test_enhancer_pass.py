@@ -220,7 +220,7 @@ class WholePassTests(PassTestCase):
         [entry] = self.ledger()["lessons"]
         self.assertEqual((entry["id"], entry["signature"], entry["status"], entry["pass_issue"]),
                          ("L-0001", WAIT_SIGNATURE, "proposed", "issue-1"))
-        self.assertEqual(entry["passes"], [{"pass": report.pass_id, "sessions": 2}])
+        self.assertEqual(entry["passes_seen"], [{"pass": report.pass_id, "sessions": 2}])
 
         evidence = self.evidence()
         self.assertEqual(len(evidence), 2)
@@ -255,7 +255,7 @@ class WholePassTests(PassTestCase):
         self.assertIn("### L-0001", body)
         self.assertIn("Sessions: 2", body)
         [entry] = self.ledger()["lessons"]
-        self.assertEqual([p["sessions"] for p in entry["passes"]], [1, 1])
+        self.assertEqual([p["sessions"] for p in entry["passes_seen"]], [1, 1])
         self.assertEqual(entry["status"], "proposed")
 
     def test_harness_fault_is_counted_and_never_proposed(self):
@@ -627,6 +627,199 @@ class JudgeCapTests(PassTestCase):
         self.assertEqual(c.signal, "hook block")
         [entry] = self.ledger()["lessons"]
         self.assertEqual(entry["signature"], WAIT_SIGNATURE)
+
+
+class LessonsAcrossPassesTests(PassTestCase):
+    """The Lesson ledger carries signatures, session counts, costliness and
+    scope from one Pass to the next."""
+
+    LATER = NOW + datetime.timedelta(days=7)
+
+    def test_one_session_now_and_one_in_a_later_pass_make_a_lesson(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        first = self.run_pass()
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual(entry["status"], "seen")
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=4000))
+
+        second = self.run_pass(now=self.LATER)
+
+        # The later Pass judged only the new session's block.
+        self.assertEqual(len(self.judge.judged), 1)
+        self.assertEqual(second.coverage["read"], {"vps": 1})
+        self.assertEqual(second.proposals, ["L-0001"])
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual(entry["passes_seen"], [{"pass": first.pass_id, "sessions": 1},
+                                           {"pass": second.pass_id, "sessions": 1}])
+        self.assertEqual(entry["status"], "proposed")
+
+    def test_a_single_costly_occurrence_is_a_lesson_at_once(self):
+        judge = ScriptedJudge()
+        real = judge.judge
+        judge.judge = lambda c, k: real(c, k)._replace(costly=True)
+        self.write_session(blocked_session())
+
+        report = self.run_pass(judge=judge)
+
+        self.assertEqual(report.proposals, ["L-0001"])
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["costly"], entry["status"]), (True, "proposed"))
+        [(_, body)] = self.tracker.posts
+        self.assertIn("### L-0001", body)
+        self.assertIn("Sessions: 1", body)
+
+    def test_an_existing_signature_grows_its_entry_and_a_new_one_makes_a_new_entry(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass()
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=4000))
+        self.write_session(blocked_session(cwd="/srv/work/gamma", start=4100,
+                                           reason=DENIED_FETCH, tool="WebFetch"))
+        judge = ScriptedJudge()
+        offered = []
+        real = judge.judge
+
+        def judging(candidate, known):
+            offered.append(list(known))
+            return real(candidate, known)
+        judge.judge = judging
+
+        self.run_pass(judge=judge, now=self.LATER)
+
+        # The Judge was shown what the ledger already held.
+        self.assertIn((WAIT_SIGNATURE, "Slept in the shell and then polled, which a hook "
+                       "blocks."), offered[0])
+        lessons = self.ledger()["lessons"]
+        self.assertEqual([(e["id"], e["signature"]) for e in lessons],
+                         [("L-0001", WAIT_SIGNATURE), ("L-0002", "fetched a denied page")])
+        self.assertEqual([p["sessions"] for p in lessons[0]["passes_seen"]], [1, 1])
+        self.assertEqual([p["sessions"] for p in lessons[1]["passes_seen"]], [1])
+        self.assertEqual([e["status"] for e in lessons], ["proposed", "seen"])
+
+    def test_a_project_specific_lesson_stays_open_until_an_occurrence_is_cross_repo(self):
+        judge = ScriptedJudge()
+        real = judge.judge
+        judge.judge = lambda c, k: real(c, k)._replace(scope="project-specific")
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(blocked_session(cwd="/srv/work/beta"))
+        self.run_pass(judge=judge)
+        self.write_session(blocked_session(cwd="/srv/work/alpha", start=4000))
+
+        report = self.run_pass(judge=judge, now=self.LATER)
+
+        self.assertEqual(report.proposals, [])
+        [(_, body)] = self.tracker.posts
+        self.assertIn("## New Proposals\n\nNone this Pass.", body)
+        self.assertIn("## Project-specific Lessons\n\n1\n", body)
+        self.assertNotIn("L-0001", body)
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["scope"], entry["status"]), ("project-specific", "open"))
+
+        # One cross-repo occurrence makes the entry cross-repo, and it is proposed.
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=14000))
+        report = self.run_pass(now=self.LATER + datetime.timedelta(days=7))
+
+        self.assertEqual(report.proposals, ["L-0001"])
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual((entry["scope"], entry["status"]), ("cross-repo", "proposed"))
+        [(_, body)] = self.tracker.posts
+        self.assertIn("## Project-specific Lessons\n\n0\n", body)
+
+    def test_the_ledger_holds_the_spec_fields_and_no_transcript_text(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(corrected_session(cwd="/srv/work/beta", start=30))
+        self.write_session(blocked_session(cwd="/srv/work/gamma", start=60))
+        self.run_pass()
+
+        with open(os.path.join(self.store, "ledger.json"), encoding="utf-8") as f:
+            raw = f.read()
+        lessons = json.loads(raw)["lessons"]
+        self.assertEqual(len(lessons), 2)
+        fields = {"id", "signature", "description", "scope", "costly", "passes_seen",
+                  "covering_rule", "pass_issue", "ticket", "fix_rung", "fix_commit", "status"}
+        for entry in lessons:
+            self.assertEqual(set(entry), fields)
+        for excerpt in ("make all", "build.log", "release notes", "changelog", "alpha",
+                        "/srv/work", "carry on", "not what I asked"):
+            self.assertNotIn(excerpt, raw)
+
+    def test_a_carried_candidate_does_not_count_its_session_twice(self):
+        # Two identical blocks in one session; the Judge fails on the second, so
+        # it carries to the next Pass. That session still counts once.
+        self.write_session(blocked_session(cwd="/srv/work/alpha")
+                           + many_blocks(1, WAIT_BLOCK, "/srv/work/alpha", start=10))
+        judge = ScriptedJudge()
+        real, calls = judge.judge, []
+
+        def second_fails(candidate, known):
+            calls.append(candidate)
+            if len(calls) == 2:
+                raise judges.JudgeError("scripted failure")
+            return real(candidate, known)
+        judge.judge = second_fails
+        self.run_pass(judge=judge)
+
+        report = self.run_pass(now=self.LATER)
+
+        self.assertEqual(report.coverage["carried"], 1)
+        self.assertEqual(report.proposals, [])
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual(sum(p["sessions"] for p in entry["passes_seen"]), 1)
+        self.assertEqual(entry["status"], "seen")
+
+    def test_a_failed_passes_evidence_does_not_hide_a_session(self):
+        # The first Pass cannot judge the block, so it carries. The second
+        # judges it real but its post fails, so nothing it counted was saved.
+        # The third carries it again, with a new session: that makes two.
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
+        with self.assertRaises(passes.PassFailed):
+            self.run_pass(tracker=StandInTracker(fail=True), now=self.LATER)
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=14000))
+
+        report = self.run_pass(now=self.LATER + datetime.timedelta(days=1))
+
+        self.assertEqual(report.coverage["carried"], 1)
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual(sum(p["sessions"] for p in entry["passes_seen"]), 2)
+        self.assertEqual(entry["status"], "proposed")
+
+    def test_a_ledger_saved_with_the_old_passes_key_still_loads(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        first = self.run_pass()
+        path = os.path.join(self.store, "ledger.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        for entry in data["lessons"]:
+            entry["passes"] = entry.pop("passes_seen")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=4000))
+
+        second = self.run_pass(now=self.LATER)
+
+        [entry] = self.ledger()["lessons"]
+        self.assertNotIn("passes", entry)
+        self.assertEqual(entry["passes_seen"], [{"pass": first.pass_id, "sessions": 1},
+                                                {"pass": second.pass_id, "sessions": 1}])
+        self.assertEqual(entry["status"], "proposed")
+
+    def test_old_evidence_with_no_folder_is_counted_lost_not_carried(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
+        folder = os.path.join(self.store, "evidence")
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            with open(path, encoding="utf-8") as f:
+                lines = [json.loads(line) for line in f if line.strip()]
+            with open(path, "w", encoding="utf-8") as f:
+                for line in lines:
+                    line.pop("folder")
+                    f.write(json.dumps(line) + "\n")
+
+        report = self.run_pass(now=self.LATER)
+
+        self.assertEqual((report.coverage["carried"], report.coverage["lost"]), (0, 1))
+        self.assertEqual(self.judge.judged, [])
 
 
 class FailedPassTests(PassTestCase):
