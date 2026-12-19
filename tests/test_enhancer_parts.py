@@ -11,6 +11,7 @@ file.
 Every session, command and message here is invented.
 """
 import datetime
+import io
 import json
 import os
 import shutil
@@ -35,7 +36,8 @@ from enhancer import run as cli  # noqa: E402
 from enhancer import sessions  # noqa: E402
 from enhancer import tracker as trackers  # noqa: E402
 from test_enhancer_pass import (NOW, WAIT_BLOCK, WORKFLOW_TEXT, blocked_session,  # noqa: E402
-                                denial, invented_repo, subagent_records, trust_the_judge)
+                                denial, invented_repo, subagent_records, tree,
+                                trust_the_judge)
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -51,8 +53,12 @@ elif '"rung"' in prompt:
 else:
     reply = {"verdict": "real", "description": "Waited in the shell.",
              "signature": "waited in the shell", "scope": "cross-repo", "costly": False}
-print(json.dumps({"result": "```json\n" + json.dumps(reply) + "\n```", "is_error": False}))
+usage = {"input_tokens": 100, "cache_creation_input_tokens": 20,
+         "cache_read_input_tokens": 300, "output_tokens": 50}  # 470 invented tokens a call
+print(json.dumps({"result": "```json\n" + json.dumps(reply) + "\n```", "is_error": False,
+                  "usage": usage}))
 '''
+CALL_TOKENS = 470
 
 
 class TempTestCase(unittest.TestCase):
@@ -405,6 +411,19 @@ class RealJudgeTests(TempTestCase):
         return {"id": "L-0001", "signature": "waited in the shell",
                 "description": "Waited in the shell.", "passes_seen": [{"pass": "P", "sessions": 2}]}
 
+    def test_the_cli_judge_counts_the_tokens_its_calls_used(self):
+        self.fake_claude()
+        judge = judges.ClaudeJudge()
+        self.assertEqual(judge.tokens, 0)
+        judge.judge(self.candidate(), [])
+        judge.judge(self.candidate(), [])
+        self.assertEqual(judge.tokens, 2 * CALL_TOKENS)
+
+    def test_an_ask_that_reports_no_usage_counts_nothing(self):
+        judge = judges.ClaudeJudge(ask=lambda prompt: '{"rounds": 3}')
+        judge.count_rounds("Invented ticket")
+        self.assertEqual(judge.tokens, 0)
+
     def test_cli_route_uses_the_pinned_model_and_no_tools_from_the_temp_dir(self):
         log = self.fake_claude()
         verdict = judges.ClaudeJudge().judge(self.candidate(), [])
@@ -753,6 +772,80 @@ class CommandLineTests(TempTestCase):
         self.assertEqual(self.quiet_main(argv, now=NOW), 1)
         self.assertFalse(os.path.exists(out))
         self.assertFalse(os.path.exists(os.path.join(store, "ledger.json")))
+
+    def test_a_dry_run_states_its_token_cost_and_writes_only_the_store_and_the_file(self):
+        self.fake_claude()
+        transcripts = os.path.join(self.root, "projects")
+        for name, cwd in (("a.jsonl", "/srv/work/alpha"), ("b.jsonl", "/srv/work/beta")):
+            self.write_transcript(blocked_session(cwd=cwd), name)
+        store = os.path.join(self.root, "store")
+        out = os.path.join(self.root, "issue.md")
+        trust_the_judge(store)
+        log = os.path.join(self.root, "claude.log")
+        leave_out = {store, out, log}
+        before = tree(self.root, leave_out)
+        repo_before = tree(REPO, {os.path.join(REPO, ".claude")})
+        argv = ["--store", store, "--transcripts", transcripts, "--dry-run", out]
+
+        self.assertEqual(self.quiet_main(argv, now=NOW), 0)
+
+        with open(out) as f:
+            text = f.read()
+        # Two judge calls, one match and one draft.
+        self.assertIn("\n## Cost\n\n- This Pass: %d tokens across its Judge calls, cache reads and writes included.\n"
+                      % (4 * CALL_TOKENS), text)
+        self.assertEqual(tree(self.root, leave_out), before)
+        self.assertEqual(tree(REPO, {os.path.join(REPO, ".claude")}), repo_before)
+
+    def test_it_runs_unattended_from_any_folder(self):
+        self.fake_claude()
+        transcripts = os.path.join(self.root, "projects")
+        self.write_transcript(blocked_session(), "a.jsonl")
+        store = os.path.join(self.root, "store")
+        out = os.path.join(self.root, "issue.md")
+        trust_the_judge(store)
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere)
+        here = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, here)
+        with mock.patch("sys.stdin", io.StringIO("")):
+            status = self.quiet_main(["--store", store, "--transcripts", transcripts,
+                                      "--dry-run", out], now=NOW)
+        self.assertEqual(status, 0)
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_the_tracker_runs_gh_from_this_repository_whatever_the_cwd(self):
+        tracker = trackers.GitHubTracker(cwd=REPO)
+        done = mock.Mock(returncode=0, stdout="https://github.com/acme/tool/issues/9\n")
+        with mock.patch("subprocess.run", return_value=done) as run:
+            tracker.post("Invented", "Invented body")
+        self.assertEqual(run.call_args.kwargs["cwd"], REPO)
+        self.assertEqual(cli.make_tracker(None, None).cwd, REPO)
+
+    def test_an_unexpected_failure_exits_one_with_one_line(self):
+        store = os.path.join(self.root, "store")
+        trust_the_judge(store)
+        err = io.StringIO()
+        with mock.patch.object(cli.passes, "run_pass",
+                               side_effect=RuntimeError("first line\nsecond line")), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr", err):
+            status = cli.main(["--store", store], now=NOW, history=object())
+        self.assertEqual(status, 1)
+        self.assertEqual(err.getvalue(),
+                         "enhancer: Pass failed: unexpected RuntimeError\n")
+
+    def test_a_commit_history_failure_is_one_line(self):
+        store = os.path.join(self.root, "store")
+        trust_the_judge(store)
+        err = io.StringIO()
+        failure = commits.CommitHistoryError("repository 1 could not be read\nzz-detail")
+        with mock.patch.object(cli.passes, "run_pass", side_effect=failure), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr", err):
+            status = cli.main(["--store", store], now=NOW, history=object())
+        self.assertEqual(status, 1)
+        self.assertEqual(err.getvalue(), "enhancer: Pass failed: the Commit history could not "
+                         "be read: repository 1 could not be read\n")
 
     def quiet_main(self, argv, now=None):
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):

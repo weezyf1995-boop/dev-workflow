@@ -324,8 +324,31 @@ def command(prompt, model, effort):
             "--effort", effort, "--tools", "", "--no-session-persistence"]
 
 
+USAGE_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                "output_tokens")
+
+
+class Reply(str):
+    """A reply's text, carrying the tokens its call used (every usage field
+    the CLI reports, cache reads and writes included)."""
+
+    def __new__(cls, text, tokens=0):
+        reply = super().__new__(cls, text)
+        reply.tokens = tokens
+        return reply
+
+
+def tokens_used(data):
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    return sum(n for n in (usage.get(k) for k in USAGE_FIELDS)
+               if type(n) is int and n > 0)
+
+
 def ask(prompt, model=JUDGE_MODEL, effort=JUDGE_EFFORT, timeout=TIMEOUT):
-    """The reply text of one headless CLI run. Raises JudgeError."""
+    """The reply text of one headless CLI run, as a Reply carrying the tokens
+    it used. Raises JudgeError."""
     cwd = tempfile.mkdtemp(prefix="enhancer-judge-")
     try:
         out = subprocess.run(command(prompt, model, effort), cwd=cwd, env=cli_env(),
@@ -343,22 +366,32 @@ def ask(prompt, model=JUDGE_MODEL, effort=JUDGE_EFFORT, timeout=TIMEOUT):
         raise JudgeError("CLI exit %s, no JSON" % out.returncode)
     if data.get("is_error"):
         raise JudgeError("CLI error: %s" % (data.get("subtype") or "unknown"))
-    return data.get("result") or ""
+    return Reply(data.get("result") or "", tokens_used(data))
 
 
 class ClaudeJudge:
+    """The Judge through the CLI. tokens is the running count of tokens its
+    calls used, for the Pass's token cost; a reply that carries no count adds
+    nothing."""
+
     def __init__(self, ask=ask):
         self.ask = ask
+        self.tokens = 0
+
+    def _ask(self, prompt):
+        reply = self.ask(prompt)
+        self.tokens += getattr(reply, "tokens", 0)
+        return reply
 
     def judge(self, candidate, known):
-        return parse_verdict(self.ask(judge_prompt(candidate, known)))
+        return parse_verdict(self._ask(judge_prompt(candidate, known)))
 
     def match(self, lesson, rules):
-        return parse_match(self.ask(match_prompt(lesson, rules)))
+        return parse_match(self._ask(match_prompt(lesson, rules)))
 
     def draft(self, lesson, covering, earlier_rung, need_removal=False):
-        return parse_proposal(self.ask(draft_prompt(lesson, covering, earlier_rung,
-                                                    need_removal)))
+        return parse_proposal(self._ask(draft_prompt(lesson, covering, earlier_rung,
+                                                     need_removal)))
 
     def count_rounds(self, message):
-        return parse_rounds(self.ask(count_rounds_prompt(message)))
+        return parse_rounds(self._ask(count_rounds_prompt(message)))

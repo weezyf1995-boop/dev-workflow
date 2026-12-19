@@ -148,6 +148,9 @@ DEFAULT_DRAFT = object()
 COVERED = judges.Covering("the workflow's bullet on waiting in the shell", "note")
 
 
+CALL_TOKENS = 1000  # the tokens the scripted Judge says each call used
+
+
 class ScriptedJudge:
     """Fixed answers: a wait block is a real cross-repo mistake, a hook
     timeout is a Harness fault, anything else is not a mistake. No rule covers
@@ -162,8 +165,10 @@ class ScriptedJudge:
         self.matched = []
         self.drafts = []
         self.counted = []
+        self.tokens = 0  # invented usage: CALL_TOKENS for every call
 
     def judge(self, candidate, known):
+        self.tokens += CALL_TOKENS
         self.judged.append(candidate)
         if self.fail_judge_on and self.fail_judge_on in candidate.event:
             raise judges.JudgeError("scripted failure")
@@ -182,10 +187,12 @@ class ScriptedJudge:
         return judges.Verdict("none", "Not a mistake.", "", "cross-repo", False)
 
     def match(self, lesson, rules):
+        self.tokens += CALL_TOKENS
         self.matched.append((lesson["id"], rules))
         return self.covering
 
     def draft(self, lesson, covering, earlier_rung, need_removal=False):
+        self.tokens += CALL_TOKENS
         self.drafts.append((lesson["id"], covering, earlier_rung, need_removal))
         if isinstance(self.draft_answer, list):
             return self.draft_answer[len(self.drafts) - 1]
@@ -200,6 +207,7 @@ class ScriptedJudge:
     def count_rounds(self, message):
         """The Fix-rounds line when there is one, else the number of times
         the message says a review sent the work back."""
+        self.tokens += CALL_TOKENS
         self.counted.append(message)
         lines = commits.fixed_lines(message)
         if lines.get("Fix-rounds", "").isdigit():
@@ -1617,7 +1625,8 @@ class BackfillTests(PassTestCase):
 
         body = self.tracker.posts[0][1]
         self.assertTrue(body.endswith(
-            "\n## Cost\n\n- Baseline, paid once by this first Pass: the 8 weeks from "
+            "\n## Cost\n\n- This Pass: 6000 tokens across its Judge calls, cache reads and writes included.\n"
+            "- Baseline, paid once by this first Pass: the 8 weeks from "
             "2026-01-12, 2 Judge calls on their Candidates and 1 count rounds calls, one per "
             "ticket commit, 3 Judge calls in all.\n"), body[-400:])
         self.assertLess(body.index("## Coverage"), body.index("## Cost"))
@@ -1875,6 +1884,131 @@ class FailedPassTests(PassTestCase):
                         judge = ScriptedJudge(draft=plain._replace(**{field: text}))
                     message = self.assert_failed_cleanly(judge=judge, reason=reason)
                     self.assertNotIn(text, message)
+
+
+def tree(root, leave_out=()):
+    """{path: (size, mtime)} of every file and folder under root, outside the
+    paths in leave_out."""
+    found = {}
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if os.path.join(folder, d) not in leave_out]
+        for name in dirs + files:
+            path = os.path.join(folder, name)
+            if path not in leave_out:
+                info = os.lstat(path)
+                found[path] = (info.st_size, info.st_mtime_ns)
+    return found
+
+
+class CostTests(PassTestCase):
+    """The issue states what this Pass's Judge calls cost in tokens."""
+
+    def cost(self, body):
+        return body.split("\n## Cost\n\n")[1]
+
+    def test_the_issue_states_the_tokens_its_judge_calls_used(self):
+        earlier_pass(self.store, NOW - 7 * DAY)
+        self.write_session(blocked_session(cwd="/srv/work/alpha", start=minute_of(NOW - DAY)))
+        self.write_session(blocked_session(cwd="/srv/work/beta",
+                                           start=minute_of(NOW - DAY) + 30))
+
+        report = self.run_pass()
+
+        # Two judge calls, then one match and one draft for the new Lesson.
+        self.assertEqual(self.cost(self.tracker.posts[0][1]),
+                         "- This Pass: 4000 tokens across its Judge calls, cache reads and writes included.\n")
+        self.assertEqual(report.coverage["tokens"], 4000)
+
+    def test_only_this_passs_calls_count(self):
+        earlier_pass(self.store, NOW - 7 * DAY)
+        judge = ScriptedJudge()
+        judge.tokens = 123456  # what the same Judge used before this Pass
+
+        self.run_pass(judge=judge)
+
+        self.assertEqual(self.cost(self.tracker.posts[0][1]),
+                         "- This Pass: 0 tokens across its Judge calls, cache reads and writes included.\n")
+
+    def test_a_judge_that_reports_no_usage_is_named_as_such(self):
+        earlier_pass(self.store, NOW - 7 * DAY)
+        judge = ScriptedJudge()
+        del judge.tokens
+
+        report = self.run_pass(judge=judge)
+
+        self.assertEqual(self.cost(self.tracker.posts[0][1]),
+                         "- This Pass: the Judge did not report its token use.\n")
+        self.assertIsNone(report.coverage["tokens"])
+
+
+def evidence_file(store, run_at, text='{"invented": true}\n'):
+    folder = os.path.join(store, "evidence")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, run_at.strftime("P-%Y%m%dT%H%M%SZ") + ".jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+class RetentionTests(PassTestCase):
+    """A Pass deletes Evidence older than 90 days by its own clock, once it has
+    posted; the ledger, Pass record and Scoreboard history stay."""
+
+    LATER = NOW + 7 * DAY
+
+    def setUp(self):
+        super().setUp()
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass()  # the first Pass: ledger, Pass record, Scoreboard history
+        self.old = evidence_file(self.store, self.LATER - 90 * DAY - HOUR)
+        self.edge = evidence_file(self.store, self.LATER - 90 * DAY)
+        self.young = evidence_file(self.store, self.LATER - 89 * DAY)
+        self.other = os.path.join(self.store, "evidence", "notes.txt")
+        with open(self.other, "w") as f:
+            f.write("not a Pass's Evidence\n")
+
+    def test_evidence_older_than_90_days_goes_and_the_rest_stays(self):
+        self.run_pass(now=self.LATER)
+
+        self.assertFalse(os.path.exists(self.old))
+        for path in (self.edge, self.young, self.other):
+            self.assertTrue(os.path.exists(path), path)
+        for name in ("ledger.json", "passes.json", "scoreboard.json", trust.RESULT_FILE):
+            self.assertTrue(os.path.exists(os.path.join(self.store, name)), name)
+        with open(os.path.join(self.store, "passes.json")) as f:
+            self.assertEqual(len(json.load(f)["passes"]), 2)
+
+    def test_a_later_pass_deletes_what_has_aged_since(self):
+        self.run_pass(now=self.LATER)
+        self.run_pass(now=self.LATER + 2 * DAY)
+
+        kept = sorted(os.listdir(os.path.join(self.store, "evidence")))
+        # Passes that found no Candidate wrote no Evidence.
+        self.assertEqual(kept, ["P-20260309T120000Z.jsonl", "notes.txt"])
+
+    def test_a_failed_pass_deletes_no_evidence(self):
+        with self.assertRaises(passes.PassFailed):
+            self.run_pass(tracker=StandInTracker(fail=True), now=self.LATER)
+
+        for path in (self.old, self.edge, self.young):
+            self.assertTrue(os.path.exists(path), path)
+
+
+class WriteScopeTests(PassTestCase):
+    """A Pass writes only inside the private store: not the sessions it reads,
+    not the repository whose rules it reads."""
+
+    def test_a_pass_changes_nothing_outside_the_store(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(corrected_session(cwd="/srv/work/beta", start=30))
+        before = tree(self.root, {self.store})
+        repo_before = tree(REPO, {os.path.join(REPO, ".claude")})
+
+        self.run_pass()
+        self.run_pass(now=NOW + 7 * DAY)
+
+        self.assertEqual(tree(self.root, {self.store}), before)
+        self.assertEqual(tree(REPO, {os.path.join(REPO, ".claude")}), repo_before)
 
 
 if __name__ == "__main__":

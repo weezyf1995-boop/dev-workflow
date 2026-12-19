@@ -28,11 +28,16 @@ reads (enhancer/rules.py), and runs the whole pipeline:
   (enhancer/scoreboard.py); write the issue, Scoreboard first; run
   the privacy check (which also refuses the names of the repositories on the
   Commit history's private list); post; and only after a successful post,
-  save the Lesson ledger, the Scoreboard history and the Pass record.
+  save the Lesson ledger, the Scoreboard history and the Pass record, and
+  delete the Evidence of Passes run more than RETENTION before this one.
+
+The issue states this Pass's token cost: what the Judge's calls used, read
+from the Judge's running `tokens` count before and after (a Judge without one
+is named in the issue as not reporting it).
 
 It returns a Report, or raises PassFailed with the reason. A failed Pass posts
-nothing and saves nothing except Evidence already written, so it can simply be
-run again.
+nothing, saves nothing except Evidence already written and deletes nothing, so
+it can simply be run again. A Pass writes nothing outside the private store.
 
 The private store holds evidence/<pass id>.jsonl, ledger.json, passes.json,
 scoreboard.json and
@@ -56,6 +61,8 @@ from enhancer.judge import JUDGE_EFFORT, JUDGE_MODEL, PROOF_FOR_RUNG, RUNGS, Jud
 from enhancer.tracker import TrackerError
 
 JUDGE_CAP = 150
+RETENTION = datetime.timedelta(days=90)  # Evidence older than this, by the Pass clock, goes
+PASS_ID = "P-%Y%m%dT%H%M%SZ"
 # A ticket commit names each reviewer and its verdict (the workflow's
 # one-commit-per-ticket rule), so in the backfill a commit is a ticket when its
 # message names a review ("Standards review", "Spec reviewer", "Reviewers",
@@ -171,6 +178,28 @@ class _Evidence:
                 "judge": outcome}
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
+
+
+def _delete_old_evidence(folder, now):
+    """Delete each Pass's Evidence file whose Pass ran more than RETENTION
+    before now, read from its name. Anything else in the folder stays. A file
+    that cannot be deleted now is left for the next Pass: the post has
+    happened, so it does not fail this one."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        stem, ext = os.path.splitext(name)
+        try:
+            ran = datetime.datetime.strptime(stem, PASS_ID).replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            continue
+        if ext == ".jsonl" and now - ran > RETENTION:
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
 
 
 def _carried(evidence_folder, record):
@@ -506,10 +535,14 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_hel
                      "is gone: %d" % coverage["lost"])
     if coverage["not_judged"]:
         lines.append("- Candidates not judged go first in the next Pass.")
+    lines += ["", "## Cost", "",
+              "- This Pass: %d tokens across its Judge calls, cache reads and writes included."
+              % coverage["tokens"]
+              if coverage.get("tokens") is not None else
+              "- This Pass: the Judge did not report its token use."]
     backfill = coverage.get("backfill")
     if backfill:
-        lines += ["", "## Cost", "",
-                  "- Baseline, paid once by this first Pass: the %d weeks from %s, %d Judge "
+        lines += ["- Baseline, paid once by this first Pass: the %d weeks from %s, %d Judge "
                   "calls on their Candidates and %d count rounds calls, one per ticket commit, "
                   "%d Judge calls in all."
                   % (scoreboards.BACKFILL_WEEKS, backfill["from"], backfill["judge_calls"],
@@ -520,7 +553,8 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_hel
 
 def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     now = now.astimezone(datetime.timezone.utc)
-    pass_id = now.strftime("P-%Y%m%dT%H%M%SZ")
+    pass_id = now.strftime(PASS_ID)
+    tokens_before = getattr(judge, "tokens", None)
     ledger_path, record_path, evidence_folder = _store_paths(store)
     refused = trust.refusal(store, JUDGE_MODEL, JUDGE_EFFORT)
     if refused:
@@ -577,13 +611,16 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
         backfill = {"from": start.date().isoformat(), "count_rounds_calls": tickets,
                     "judge_calls": sum(starts[c.session] < this_week for c in to_judge)}
 
+    tokens_after = getattr(judge, "tokens", None)
     coverage = {"read": {r.kind: len(r.sessions) for r in readings},
                 "skipped": sum(r.skipped for r in readings),
                 "unreadable": sum(r.unreadable for r in readings),
                 "candidates": len(found), "not_judged": not_judged, "carried": len(carried),
                 "lost": lost,
                 "signals": dict(collections.Counter(c.signal for c in found)),
-                "backfill": backfill}
+                "backfill": backfill,
+                "tokens": (tokens_after - tokens_before
+                           if None not in (tokens_before, tokens_after) else None)}
     # The first Pass counts no ticket from before its baseline began.
     board.add([s.start for s in read_sessions], [starts[r] for r in real if r in starts],
               [c for c in landed if not first or c.at >= start], since)
@@ -614,4 +651,5 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     record.append({"id": pass_id, "run_at": now.isoformat(), "issue": issue,
                    "coverage": coverage})
     ledgers.write_json(record_path, {"passes": record})
+    _delete_old_evidence(evidence_folder, now)
     return Report(pass_id, issue, coverage, [e["id"] for e, _, _ in drafted])

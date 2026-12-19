@@ -60,13 +60,15 @@ def tickets_in(issues, pass_issue, since):
 
 
 class GitHubTracker:
-    def __init__(self, repo=None):
-        self.repo = repo  # owner/name; None means the repository gh finds from the cwd
+    def __init__(self, repo=None, cwd=None):
+        self.repo = repo  # owner/name; None means the repository gh finds from cwd
+        self.cwd = cwd  # the folder gh runs in; None means the current one
 
     def _gh(self, args, repo):
         cmd = ["gh"] + args + (["--repo", repo] if repo else [])
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                                 cwd=self.cwd, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as err:
             raise TrackerError("gh %s failed: %s" % (args[1], err))
         if out.returncode != 0:
@@ -101,7 +103,8 @@ class GitHubTracker:
         if self.repo:
             cmd += ["--repo", self.repo]
         try:
-            out = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=120)
+            out = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=120,
+                                 cwd=self.cwd)
         except (OSError, subprocess.TimeoutExpired) as err:
             raise TrackerError("gh issue create failed: %s" % err)
         if out.returncode != 0:

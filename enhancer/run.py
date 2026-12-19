@@ -14,14 +14,19 @@ the real Judge, the private store and reading rulings (read-only) included,
 runs as normal.
 The Commit history reads the main branch of this repository and of every
 repository on the private list in the store (enhancer/commits.py, LIST_FILE).
---repo names the GitHub repository to post to (default: the one gh finds).
+--repo names the GitHub repository to post to (default: the one gh finds from
+this repository's checkout, whatever the current folder).
 A store with no Pass record makes this the first Pass, which backfills the
 eight weeks before it as a baseline (enhancer/passes.py) and costs up to 150
 Judge calls a week plus one per ticket commit in those weeks.
 
 Prints one line naming the Pass and its issue. Exits 0 on success, 1 when the
-Pass failed (with the reason; nothing was posted and only Evidence was saved),
-and 2 on a usage error.
+Pass failed (one line on stderr with the reason; nothing was posted and only
+Evidence was saved), and 2 on a usage error.
+
+It runs unattended, as the weekly timer runs it: it asks nothing, needs no
+terminal and does not depend on the current folder. It writes only inside
+the private store and the --dry-run file; it makes no commits.
 """
 import argparse
 import datetime
@@ -49,6 +54,16 @@ def resolve_store(flag):
     return store, None
 
 
+def make_tracker(repo, dry_run):
+    github = trackers.GitHubTracker(repo, cwd=REPO)
+    return trackers.FileTracker(dry_run, reader=github) if dry_run else github
+
+
+def _one_line(err):
+    lines = str(err).strip().splitlines()
+    return lines[0] if lines else ""
+
+
 def main(argv=None, now=None, judge=None, history=None):
     parser = argparse.ArgumentParser(description="Run one Enhancer Pass.")
     parser.add_argument("--store")
@@ -60,19 +75,22 @@ def main(argv=None, now=None, judge=None, history=None):
     if problem:
         print("enhancer: %s" % problem, file=sys.stderr)
         return 2
-    github = trackers.GitHubTracker(args.repo)
-    tracker = trackers.FileTracker(args.dry_run, reader=github) if args.dry_run else github
+    tracker = make_tracker(args.repo, args.dry_run)
     try:
         history = history or commits.GitHistory.from_store(store, REPO)
         report = passes.run_pass([sessions.VpsSessions(args.transcripts)],
                                  judge or judges.ClaudeJudge(), tracker, history, store,
                                  now or datetime.datetime.now(datetime.timezone.utc))
     except commits.CommitHistoryError as err:
-        print("enhancer: Pass failed: the Commit history could not be read: %s" % err,
-              file=sys.stderr)
+        print("enhancer: Pass failed: the Commit history could not be read: %s"
+              % _one_line(err), file=sys.stderr)
         return 1
     except passes.PassFailed as err:
-        print("enhancer: Pass failed: %s" % err, file=sys.stderr)
+        print("enhancer: Pass failed: %s" % _one_line(err), file=sys.stderr)
+        return 1
+    except Exception as err:  # unattended: one line, never a traceback
+        # Only the type: the message could carry a private path into the journal.
+        print("enhancer: Pass failed: unexpected %s" % type(err).__name__, file=sys.stderr)
         return 1
     print("Pass %s: %d Proposals, issue %s" % (report.pass_id, len(report.proposals), report.issue))
     return 0
