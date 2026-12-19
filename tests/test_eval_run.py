@@ -4,7 +4,8 @@ Three groups: the pure functions that parse result files, build the floor and
 find regressions; main() with run_once replaced by a fake, so the wiring from
 flags to output and exit status is exercised; and checks/24-model-names.sh run
 on a small repository root, to show it fails when the runner's default model
-or effort leaves the Coordinator row of the Models table.
+or effort leaves the Coordinator row of the Models table, or the Enhancer's
+pinned Judge leaves the Helper subagent row.
 """
 import contextlib
 import io
@@ -475,26 +476,36 @@ Some prose that names only roles.
 |---|---|---|
 %s| High-risk builder | opus | medium |
 | Low-risk builder | sonnet | high |
-
+%s
 ### The ticket loop
 
 More prose.
 """
 COORDINATOR = '| Coordinator | opus (settings value `"model": "opus"`) | high |\n'
+HELPER = "| Helper subagent (exploration, the spec check) | sonnet | high |\n"
+JUDGE_TEXT = '''import os
+
+# The Helper subagent row.
+JUDGE_MODEL = "%s"
+JUDGE_EFFORT = "%s"
+'''
 
 
 class ModelTableCheckTests(unittest.TestCase):
     """checks/24-model-names.sh, run on a small root through its process boundary."""
 
-    def run_check(self, model="opus", effort="high", row=COORDINATOR, runner_text=None):
+    def run_check(self, model="opus", effort="high", row=COORDINATOR, runner_text=None,
+                  helper=HELPER, judge_model="sonnet", judge_effort="high", judge_text=None):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
         files = {
-            "workflow/dev-workflow.md": WORKFLOW % row,
+            "workflow/dev-workflow.md": WORKFLOW % (row, helper),
             "docs/workflow-guide.md": "# Guide\n\nRoles only.\n",
             "README.md": "# Readme\n\nRoles only.\n",
             "evals/run.py": runner_text if runner_text is not None
             else 'DEFAULT_MODEL = "%s"\nDEFAULT_EFFORT = "%s"\n' % (model, effort),
+            "enhancer/judge.py": judge_text if judge_text is not None
+            else JUDGE_TEXT % (judge_model, judge_effort),
         }
         for rel, text in files.items():
             full = os.path.join(root, rel)
@@ -538,6 +549,27 @@ class ModelTableCheckTests(unittest.TestCase):
         leaked = COORDINATOR + "\n### After\n\nUse opus here.\n\n"
         self.assertFails(self.run_check(row=leaked), "workflow/dev-workflow.md:13: 'opus' outside the Models block")
 
+
+    def test_a_judge_model_off_the_helper_row_fails(self):
+        self.assertFails(self.run_check(judge_model="opus"), "enhancer/judge.py", "JUDGE_MODEL",
+                         "'opus'", "'sonnet'", "Helper subagent")
+
+    def test_a_judge_effort_off_the_helper_row_fails(self):
+        self.assertFails(self.run_check(judge_effort="medium"), "enhancer/judge.py",
+                         "JUDGE_EFFORT", "'medium'", "'high'")
+
+    def test_a_changed_helper_row_fails_until_the_judge_follows(self):
+        helper = "| Helper subagent (exploration) | haiku | low |\n"
+        self.assertFails(self.run_check(helper=helper), "JUDGE_MODEL", "JUDGE_EFFORT")
+        result = self.run_check(helper=helper, judge_model="haiku", judge_effort="low")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_table_without_a_helper_row_fails(self):
+        self.assertFails(self.run_check(helper=""), "Helper subagent")
+
+    def test_a_judge_without_the_pinned_constants_fails(self):
+        self.assertFails(self.run_check(judge_text="MODEL = 'sonnet'\n"), "enhancer/judge.py",
+                         "JUDGE_MODEL")
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ sys.path.insert(0, REPO)
 from enhancer import judge as judges  # noqa: E402
 from enhancer import passes  # noqa: E402
 from enhancer import sessions  # noqa: E402
+from enhancer import trust  # noqa: E402
 
 NOW = datetime.datetime(2026, 3, 9, 12, 0, tzinfo=datetime.timezone.utc)
 WAIT_BLOCK = ("<tool_use_error>Blocked: sleep 45 followed by: cat build.log. To wait for a "
@@ -109,6 +110,18 @@ def many_blocks(n, reason, cwd, start=0, tool="Bash", kind=None):
     return records
 
 
+def trust_the_judge(store, **fields):
+    """Write a Judge result to the store: by default one that clears both
+    Bars on the pinned model and effort, so the trust gate lets a Pass run."""
+    result = {"format": trust.FORMAT, "model": judges.JUDGE_MODEL,
+              "effort": judges.JUDGE_EFFORT, "runs": 3, "real_precision": 0.8,
+              "mistakes_found": 0.6}
+    result.update(fields)
+    os.makedirs(store, exist_ok=True)
+    with open(os.path.join(store, trust.RESULT_FILE), "w", encoding="utf-8") as f:
+        json.dump(result, f)
+
+
 DEFAULT_DRAFT = object()
 
 
@@ -167,6 +180,7 @@ class PassTestCase(unittest.TestCase):
         self.store = os.path.join(self.root, "store")
         os.makedirs(self.transcripts)
         self.addCleanup(shutil.rmtree, self.root)
+        trust_the_judge(self.store)
 
     def write_session(self, records, folder="proj"):
         path = os.path.join(self.transcripts, folder, "%s.jsonl" % uuid.uuid4())
@@ -820,6 +834,60 @@ class LessonsAcrossPassesTests(PassTestCase):
 
         self.assertEqual((report.coverage["carried"], report.coverage["lost"]), (0, 1))
         self.assertEqual(self.judge.judged, [])
+
+
+class TrustGateTests(PassTestCase):
+    """A Pass begins with the trust gate: with no Judge result, one from
+    another model or effort, or a score under either Bar, it fails with the
+    reason, never calls the Judge, and posts and saves nothing."""
+
+    def assertRefused(self, *needles):
+        self.write_session(blocked_session())
+        judge, tracker = ScriptedJudge(), StandInTracker()
+        with self.assertRaises(passes.PassFailed) as caught:
+            self.run_pass(judge=judge, tracker=tracker)
+        reason = str(caught.exception)
+        self.assertIn("trust gate", reason)
+        for needle in needles:
+            self.assertIn(needle, reason)
+        self.assertEqual((judge.judged, tracker.posts), ([], []))
+        self.assertEqual(sorted(os.listdir(self.store)), [trust.RESULT_FILE])
+
+    def test_a_result_that_clears_both_bars_lets_the_pass_run(self):
+        self.write_session(blocked_session())
+        self.assertEqual(len(self.run_pass().proposals), 0)
+        self.assertEqual(len(self.tracker.posts), 1)
+
+    def test_no_result_is_refused(self):
+        os.remove(os.path.join(self.store, trust.RESULT_FILE))
+        self.write_session(blocked_session())
+        judge, tracker = ScriptedJudge(), StandInTracker()
+        with self.assertRaises(passes.PassFailed) as caught:
+            self.run_pass(judge=judge, tracker=tracker)
+        self.assertIn("no Judge result", str(caught.exception))
+        self.assertEqual((judge.judged, tracker.posts), ([], []))
+        self.assertEqual(os.listdir(self.store), [])
+
+    def test_a_result_from_another_model_is_refused(self):
+        trust_the_judge(self.store, model="another-model")
+        self.assertRefused("another-model", judges.JUDGE_MODEL)
+
+    def test_a_result_from_another_effort_is_refused(self):
+        trust_the_judge(self.store, effort="low")
+        self.assertRefused("effort low", "effort %s" % judges.JUDGE_EFFORT)
+
+    def test_real_verdicts_under_their_bar_are_refused(self):
+        trust_the_judge(self.store, real_precision=0.69)
+        self.assertRefused("69% of its real verdicts", "Bar of 70%")
+
+    def test_marked_mistakes_found_under_their_bar_are_refused(self):
+        trust_the_judge(self.store, mistakes_found=0.49)
+        self.assertRefused("49% of the marked mistakes", "Bar of 50%")
+
+    def test_an_unreadable_result_is_refused(self):
+        with open(os.path.join(self.store, trust.RESULT_FILE), "w") as f:
+            f.write("{")
+        self.assertRefused("could not be read")
 
 
 class FailedPassTests(PassTestCase):

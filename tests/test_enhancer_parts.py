@@ -28,7 +28,7 @@ from enhancer import privacy  # noqa: E402
 from enhancer import run as cli  # noqa: E402
 from enhancer import sessions  # noqa: E402
 from test_enhancer_pass import (NOW, WAIT_BLOCK, blocked_session, denial,  # noqa: E402
-                                subagent_records)
+                                subagent_records, trust_the_judge)
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -313,6 +313,7 @@ class CommandLineTests(TempTestCase):
             self.write_transcript(blocked_session(cwd=cwd), name)
         out = os.path.join(self.root, "issue.md")
         store = os.path.join(self.root, "store")
+        trust_the_judge(store)
         with mock.patch.dict(os.environ, {cli.STORE_ENV: store}):
             status = self.quiet_main(["--transcripts", transcripts, "--dry-run", out], now=NOW)
         self.assertEqual(status, 0)
@@ -322,6 +323,16 @@ class CommandLineTests(TempTestCase):
         self.assertIn("### L-0001: Waited in the shell.", text)
         self.assertIn("- Sessions: 2", text)
         self.assertTrue(os.path.exists(os.path.join(store, "ledger.json")))
+
+    def test_a_pass_with_no_judge_result_exits_one_and_writes_no_issue(self):
+        self.fake_claude()
+        transcripts = os.path.join(self.root, "projects")
+        self.write_transcript(blocked_session(), "a.jsonl")
+        out = os.path.join(self.root, "issue.md")
+        argv = ["--store", os.path.join(self.root, "store"), "--transcripts", transcripts,
+                "--dry-run", out]
+        self.assertEqual(self.quiet_main(argv, now=NOW), 1)
+        self.assertFalse(os.path.exists(out))
 
     def quiet_main(self, argv, now=None):
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):

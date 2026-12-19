@@ -10,12 +10,17 @@
 # effort in the Coordinator row of the table in that block. The model is the
 # first word of the row's Model cell. tests/test_eval_run.py runs this check
 # on a small root to show both failures.
+#
+# Likewise the Enhancer's real Judge runs as a helper subagent: JUDGE_MODEL and
+# JUDGE_EFFORT in enhancer/judge.py must equal the Helper subagent row. They
+# are read from the file's own assignments, without importing it.
 # -B keeps bytecode out of the repository.
 
 set -u
 cd "${REPO_ROOT:-.}" || exit 1
 
 exec python3 -B - <<'PY'
+import ast
 import importlib.util
 import re
 import sys
@@ -25,7 +30,9 @@ HEADING = re.compile(r"^#{1,6}\s")
 MODELS = re.compile(r"^#{1,6}\s+Models\s*$")
 COORDINATOR = re.compile(r"^\|\s*Coordinator\s*\|\s*([\w.-]+)[^|]*\|\s*([\w.-]+)\s*\|\s*$")
 WORKFLOW = "workflow/dev-workflow.md"
+HELPER = re.compile(r"^\|\s*Helper subagent\b[^|]*\|\s*([\w.-]+)[^|]*\|\s*([\w.-]+)\s*\|\s*$")
 RUNNER = "evals/run.py"
+JUDGE = "enhancer/judge.py"
 
 # (path, skip the Models block?)
 FILES = [(WORKFLOW, True),
@@ -34,6 +41,7 @@ FILES = [(WORKFLOW, True),
 
 hits = []
 coordinator = None  # (line number, model, effort)
+helper = None  # the same, for the Helper subagent row
 for path, honour_block in FILES:
     try:
         with open(path, encoding="utf-8") as fh:
@@ -54,6 +62,9 @@ for path, honour_block in FILES:
                 row = COORDINATOR.match(line)
                 if row and coordinator is None:
                     coordinator = (n, row.group(1), row.group(2))
+                row = HELPER.match(line)
+                if row and helper is None:
+                    helper = (n, row.group(1), row.group(2))
                 continue
         for m in NAME.finditer(line):
             hits.append(f"{path}:{n}: '{m.group(0)}' outside the Models block")
@@ -77,8 +88,33 @@ else:
             hits.append(f"{RUNNER}: {constant} is {have!r}, but the Coordinator row's {what} is "
                         f"{want!r} ({WORKFLOW}:{n})")
 
+if helper is None:
+    hits.append(f"{WORKFLOW}: no Helper subagent row with a model and an effort in the Models table")
+else:
+    n, model, effort = helper
+    try:
+        with open(JUDGE, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), JUDGE)
+    except (OSError, SyntaxError) as err:
+        print(f"{JUDGE}: cannot be read ({err})")
+        sys.exit(1)
+    pinned = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            try:
+                pinned[node.targets[0].id] = ast.literal_eval(node.value)
+            except ValueError:
+                continue
+    for constant, want, what in (("JUDGE_MODEL", model, "model"), ("JUDGE_EFFORT", effort, "effort")):
+        have = pinned.get(constant)
+        if have != want:
+            hits.append(f"{JUDGE}: {constant} is {have!r}, but the Helper subagent row's {what} is "
+                        f"{want!r} ({WORKFLOW}:{n})")
+
 if hits:
     print("\n".join(hits))
     sys.exit(1)
-print("model names appear only in the Models block; the routing evals run as the coordinator.")
+print("model names appear only in the Models block; the routing evals run as the coordinator; "
+      "the Enhancer's Judge runs as a helper subagent.")
 PY

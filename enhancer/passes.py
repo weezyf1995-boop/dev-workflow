@@ -4,7 +4,9 @@ run_pass(sources, judge, tracker, store, now) is handed its collaborators (a
 list of Session sources, a Judge and a Tracker), a clock reading and the path
 of the private store, and runs the whole pipeline:
 
-  read the sessions that began since the last Pass; filter them to Candidates;
+  confirm the trust gate (the Judge's result in the private store, made on
+  the pinned model and effort, clears both Bars); read the sessions that
+  began since the last Pass; filter them to Candidates;
   put them in the Judge's order behind the Candidates the last Pass did not
   judge; judge at most JUDGE_CAP of them (writing Evidence for every one,
   judged or not, as it goes); record the real ones in the Lesson ledger
@@ -18,7 +20,8 @@ It returns a Report, or raises PassFailed with the reason. A failed Pass posts
 nothing and saves nothing except Evidence already written, so it can simply be
 run again.
 
-The private store holds evidence/<pass id>.jsonl, ledger.json and passes.json.
+The private store holds evidence/<pass id>.jsonl, ledger.json, passes.json and
+the Judge's result (enhancer/trust.py).
 It lives outside the repository.
 """
 import collections
@@ -30,7 +33,8 @@ from enhancer import candidates as filters
 from enhancer import ledger as ledgers
 from enhancer import privacy
 from enhancer import sessions
-from enhancer.judge import JudgeError
+from enhancer import trust
+from enhancer.judge import JUDGE_EFFORT, JUDGE_MODEL, JudgeError
 from enhancer.tracker import TrackerError
 
 JUDGE_CAP = 150
@@ -261,6 +265,9 @@ def run_pass(sources, judge, tracker, store, now):
     now = now.astimezone(datetime.timezone.utc)
     pass_id = now.strftime("P-%Y%m%dT%H%M%SZ")
     ledger_path, record_path, evidence_folder = _store_paths(store)
+    refused = trust.refusal(store, JUDGE_MODEL, JUDGE_EFFORT)
+    if refused:
+        raise PassFailed("the trust gate refused: %s" % refused)
     try:
         record = _load_record(record_path)
         ledger = ledgers.Ledger.load(ledger_path)
