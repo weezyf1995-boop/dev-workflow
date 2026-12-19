@@ -5,7 +5,9 @@ list of Session sources, a Judge and a Tracker), a clock reading and the path
 of the private store, and runs the whole pipeline:
 
   read the sessions that began since the last Pass; filter them to Candidates;
-  judge each (writing its Evidence as it goes); record the real ones in the
+  put them in the Judge's order behind the Candidates the last Pass did not
+  judge; judge at most JUDGE_CAP of them (writing Evidence for every one,
+  judged or not, as it goes); record the real ones in the
   Lesson ledger; draft a Proposal for each cross-repo Lesson that has none;
   write the issue; run the privacy check; post; and only after a successful
   post, save the Lesson ledger and the Pass record.
@@ -25,9 +27,12 @@ import os
 from enhancer import candidates as filters
 from enhancer import ledger as ledgers
 from enhancer import privacy
+from enhancer import sessions
 from enhancer.judge import JudgeError
 from enhancer.tracker import TrackerError
 
+JUDGE_CAP = 150
+CORRECTION_KEY = "correction"  # how a Harness fault found by a correction is grouped
 ROUTING_PROOF = "Every Proposal also needs a full routing eval run with no Regression."
 
 Report = collections.namedtuple("Report", "pass_id issue coverage proposals")
@@ -55,31 +60,89 @@ def _last_run(record):
 
 
 class _Evidence:
-    """Appends one line per judged Candidate to this Pass's Evidence file."""
+    """This Pass's Evidence file: one line per Candidate, judged or not, with
+    the working folder of its session (private, like the excerpts) so a later
+    Pass that carries the Candidate can still keep that folder's name out of
+    its issue. Writing and reading the line format both live here."""
 
-    def __init__(self, folder, pass_id, now):
+    def __init__(self, folder, pass_id, now, folders):
         self.path = os.path.join(folder, pass_id + ".jsonl")
         self.written_at = now.isoformat()
+        self.folders = folders  # session ref -> working folder
         os.makedirs(folder, exist_ok=True)
 
-    def write(self, candidate, verdict=None, error=None):
+    @staticmethod
+    def not_judged(folder, pass_id):
+        """The Candidates a Pass did not judge, in its order, each with its
+        session's working folder; None when that Pass's Evidence is gone."""
+        path = os.path.join(folder, pass_id + ".jsonl")
+        if not os.path.exists(path):
+            return None
+        found = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                data = json.loads(line)
+                if "verdict" in data["judge"]:
+                    continue
+                excerpt = data["excerpt"]
+                found.append((filters.Candidate(
+                    data["signal"], sessions.SessionRef(*data["session"]), data["position"],
+                    data["grouping_key"], excerpt["before"], excerpt["event"], excerpt["after"]),
+                    data["folder"]))
+        return found
+
+    def write(self, candidate, verdict=None, error=None, not_judged=None):
+        if verdict:
+            outcome = verdict._asdict()
+        else:
+            outcome = {"error": error} if error else {"not_judged": not_judged}
         line = {"written_at": self.written_at, "signal": candidate.signal,
-                "session": list(candidate.session), "position": candidate.position,
+                "session": list(candidate.session), "folder": self.folders[candidate.session],
+                "position": candidate.position,
                 "grouping_key": candidate.grouping_key,
-                "excerpt": {"before": candidate.before, "block": candidate.block,
+                "excerpt": {"before": candidate.before, "event": candidate.event,
                             "after": candidate.after},
-                "judge": verdict._asdict() if verdict else {"error": error}}
+                "judge": outcome}
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
 
 
+def _carried(evidence_folder, record):
+    """(Candidates the last Pass did not judge, their sessions' folders, how
+    many of them were lost because the last Pass's Evidence is gone)."""
+    if not record:
+        return [], {}, 0
+    found = _Evidence.not_judged(evidence_folder, record[-1]["id"])
+    if found is None:
+        return [], {}, record[-1]["coverage"].get("not_judged", 0)
+    return [c for c, _ in found], {c.session: folder for c, folder in found}, 0
+
+
+def _judge_order(carried, fresh):
+    """The order a Pass judges in: Candidates carried from the last Pass;
+    then blocks and denials, the largest grouping-key group first; then
+    corrections, newest first. `fresh` comes in session order, oldest first."""
+    events = [c for c in fresh if c.signal != filters.CORRECTION_SIGNAL]
+    sizes = collections.Counter(c.grouping_key for c in events)
+    events.sort(key=lambda c: (-sizes[c.grouping_key], c.grouping_key))
+    corrections = [c for c in fresh if c.signal == filters.CORRECTION_SIGNAL]
+    return carried + events + corrections[::-1]
+
+
 def _judge_all(found, judge, known, evidence):
-    """Judge each Candidate. Returns (findings by signature, Harness faults by
-    grouping key, count not judged). A signature coined by an earlier
-    Candidate in this Pass is offered to the later ones."""
+    """Judge the first JUDGE_CAP Candidates. Returns (findings by signature,
+    Harness faults by grouping key, count not judged). A Candidate over the
+    cap, or whose judge call fails, is not judged; its Evidence says so, and
+    the next Pass judges it first. A signature coined by an earlier Candidate
+    in this Pass is offered to the later ones."""
     findings, harness, not_judged = {}, collections.Counter(), 0
     known = list(known)
-    for candidate in found:
+    for candidate in found[JUDGE_CAP:]:
+        evidence.write(candidate, not_judged="over the cap")
+    not_judged += len(found[JUDGE_CAP:])
+    for candidate in found[:JUDGE_CAP]:
         try:
             verdict = judge.judge(candidate, known)
         except JudgeError as err:
@@ -102,7 +165,7 @@ def _judge_all(found, judge, known, evidence):
             f["costly"] = f["costly"] or verdict.costly
             f["sessions"].add(candidate.session)
         elif verdict.verdict == "harness":
-            harness[candidate.grouping_key] += 1
+            harness[candidate.grouping_key or CORRECTION_KEY] += 1
     return findings, harness, not_judged
 
 
@@ -150,9 +213,17 @@ def _issue_text(pass_id, now, drafted, harness, ledger, coverage):
               "- Sessions skipped (working folder under the temp directory): %d"
               % coverage["skipped"],
               "- Sessions that could not be read: %d" % coverage["unreadable"],
+              "- Candidates by signal: %s"
+              % ", ".join("%s %d" % (s, coverage["signals"].get(s, 0)) for s in filters.SIGNALS),
+              "- Candidates carried from the last Pass: %d" % coverage["carried"],
               "- Candidates: %d found, %d judged, %d not judged"
               % (coverage["candidates"], coverage["candidates"] - coverage["not_judged"],
                  coverage["not_judged"])]
+    if coverage["lost"]:
+        lines.append("- Candidates the last Pass did not judge, lost because its Evidence "
+                     "is gone: %d" % coverage["lost"])
+    if coverage["not_judged"]:
+        lines.append("- Candidates not judged go first in the next Pass.")
     return "Enhancer Pass %s" % now.strftime("%Y-%m-%d"), "\n".join(lines) + "\n"
 
 
@@ -167,12 +238,18 @@ def run_pass(sources, judge, tracker, store, now):
         raise PassFailed("the private store could not be read: %s" % err)
     since = _last_run(record)
 
+    try:
+        carried, folders, lost = _carried(evidence_folder, record)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        raise PassFailed("the last Pass's Evidence could not be read: %s" % err)
+
     readings = [source.read(since) for source in sources]
-    sessions = [s for r in readings for s in r.sessions]
-    found = filters.find_candidates(sessions)
+    read_sessions = sorted((s for r in readings for s in r.sessions), key=lambda s: s.start)
+    found = _judge_order(carried, filters.find_candidates(read_sessions))
+    folders.update((s.ref, s.folder) for s in read_sessions)
 
     try:
-        evidence = _Evidence(evidence_folder, pass_id, now)
+        evidence = _Evidence(evidence_folder, pass_id, now, folders)
         findings, harness, not_judged = _judge_all(found, judge, ledger.known(), evidence)
     except OSError as err:
         raise PassFailed("Evidence could not be written: %s" % err)
@@ -184,11 +261,14 @@ def run_pass(sources, judge, tracker, store, now):
     coverage = {"read": {r.kind: len(r.sessions) for r in readings},
                 "skipped": sum(r.skipped for r in readings),
                 "unreadable": sum(r.unreadable for r in readings),
-                "candidates": len(found), "not_judged": not_judged}
+                "candidates": len(found), "not_judged": not_judged, "carried": len(carried),
+                "lost": lost,
+                "signals": dict(collections.Counter(c.signal for c in found))}
     title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage)
 
-    excerpts = [text for c in found for text in (c.before, c.block, c.after)]
-    names = privacy.folder_names(s.folder for s in sessions)
+    excerpts = [text for c in found for text in (c.before, c.event, c.after)]
+    # Carried Candidates' folders too: their sessions were read by an earlier Pass.
+    names = privacy.folder_names(folders.values())
     reasons = privacy.refusals(title + "\n" + body, excerpts, names)
     if reasons:
         raise PassFailed("the privacy check refused the issue: %s" % "; ".join(reasons))

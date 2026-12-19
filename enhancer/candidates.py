@@ -1,23 +1,61 @@
 """The Filter: a pure function from sessions to Candidates, with no model call.
 
-This ticket keeps one signal, a hook block. A Candidate carries its signal, its
-session reference and position, a grouping key (the block's reason with its
-arguments stripped) and the context the Judge needs: the assistant turn before
-the block, the block itself and the next turn a person wrote, where there is
-one. Excerpts are capped so one long turn cannot swamp the Judge.
+It keeps three signals:
+  - a hook block;
+  - a permission denial;
+  - a correction: a message a person wrote directly after an assistant turn
+    that matches CORRECTION, a fixed and deliberately broad list of
+    phrasings. It over-collects on purpose; the Judge decides what is real.
+Plain tool errors, interrupts and repeated calls are not signals.
+
+Blocks and denials in a subagent's transcript count as the parent session's.
+A subagent's "user" turns are briefs, so they are never corrections.
+
+A Candidate carries its signal, its session reference and position, a grouping
+key (for a block or denial, the tool and the reason with its arguments
+stripped; None for a correction) and the context the Judge needs: the
+assistant turn before, the event itself and the next turn a person wrote,
+where there is one. Excerpts are capped so one long turn cannot swamp the
+Judge. Candidates come out in session order, and within a session in the
+order of its turns, the parent's before its subagents'.
 """
 import json
 import re
 from collections import namedtuple
 
+from enhancer import sessions
+
 HOOK_BLOCK = "hook block"
+DENIAL = "permission denial"
+CORRECTION_SIGNAL = "correction"
+SIGNALS = (HOOK_BLOCK, DENIAL, CORRECTION_SIGNAL)
 EXCERPT_CHARS = 1500
 KEY_WORDS = 5  # enough to name the kind of block
 
-Candidate = namedtuple("Candidate", "signal session position grouping_key before block after")
+# event is the block's or denial's reason, or the person's message.
+Candidate = namedtuple("Candidate", "signal session position grouping_key before event after")
 
-# Words a grouping key may keep: the generic vocabulary of hook and harness
-# messages. Anything else in a reason (a name, a command, an argument) is
+# Correction phrasings, written from generic English: a person saying no,
+# saying it was wrong, repeating an instruction, asking why, or asking to undo.
+CORRECTION = re.compile(r"""(?ix)
+    (^|[^\w'])(
+      no\b(?!\s+(problem|worries|rush|need)) | nope | wrong | incorrect | not\s+right
+    | that'?s\s+not | this\s+is\s+not | not\s+what\s+i | i\s+(said|told\s+you|asked|meant)
+    | i\s+didn'?t\s+(ask|say|want|mean) | i\s+did\s+not\s+(ask|say|want|mean)
+    | why\s+(did|are|would|is|do)\s+you | you\s+(forgot|missed|broke|ignored|skipped|keep)
+    | you\s+(should|shouldn'?t|should\s+not)(\s+have)? | you\s+were\s+supposed
+    | (don'?t|do\s+not|never|stop)\b | again\b | revert | undo | roll\s+(it\s+)?back
+    | put\s+it\s+back | still\s+(broken|failing|wrong|not) | (that|it|this)\s+broke
+    | (doesn'?t|does\s+not|didn'?t|did\s+not)\s+work | not\s+working | instead\b
+    | actually\b | (please\s+)?read\s+(it|the|my)\s+ | as\s+i\s+(said|asked)
+    | (that|it|this)\s+(is|was)\s+(a\s+)?(mistake|bad|broken)
+    )""")
+# A person's turn that is not their own words: a resumed session's summary or
+# a command's output the CLI wraps in tags.
+NOT_TYPED = re.compile(r"^\s*(<|This session is being continued)")
+
+# Words a grouping key may keep: the generic vocabulary of hook, harness and
+# permission messages. Anything else in a reason (a name, a command, an argument) is
 # dropped, so a key never carries private text into the issue.
 KEY_VOCABULARY = frozenset("""
 a an and any are as at be before block blocked blocking by can cannot command core
@@ -25,6 +63,9 @@ denied deny did directory edit error file followed for force frozen hook hooks i
 its loop mode monitor must not of on only out outside path permission permissions
 policy poll posttooluse pretooluse read respond rule rules sandbox sleep stop the this
 timed timeout to tool until use wait was with without write
+action approval auto been can't classifier contains doesn't don't gave has multiple
+needs no operations operators proceed request requested require requires server-side
+shell user variable want
 """.split())
 EDGE = "\"'`()[]{}<>,;!?.:"
 # A token with any of these left after trimming its edges is a path or argument.
@@ -56,12 +97,19 @@ def key_tool(tool):
     return "mcp tool" if tool.startswith(MCP_PREFIX) else "tool"
 
 
-def grouping_key(block):
-    """The tool and the first vocabulary words of the reason, numbers as N:
-    the block with its command and arguments stripped, so blocks of one kind
-    group together whatever they hit."""
+def grouping_key(event, denial=False):
+    """The tool and the first vocabulary words of a block's or denial's
+    reason, numbers as N: the event with its command and arguments stripped,
+    so events of one kind group together whatever they hit. A denial's key
+    starts "denied" and skips the CLI's fixed refusal wording, which would
+    otherwise use up the words, so different denial reasons group apart."""
+    reason = event["reason"]
     kept = []
-    for token in block["reason"].split():
+    if denial:
+        refusal = sessions.DENIAL_TEXT.search(reason)
+        reason = reason[refusal.end():] if refusal else reason
+        kept.append("denied")
+    for token in reason.split():
         token = token.strip(EDGE)
         if not token or PATH_LIKE.search(token):
             continue
@@ -69,9 +117,9 @@ def grouping_key(block):
             kept.append("N")
         elif token.lower() in KEY_VOCABULARY:
             kept.append(token)
-        if len(kept) == KEY_WORDS:
+        if len(kept) == KEY_WORDS + denial:
             break
-    return "%s: %s" % (key_tool(block["tool"]), " ".join(kept) or "unrecognised reason")
+    return "%s: %s" % (key_tool(event["tool"]), " ".join(kept) or "unrecognised reason")
 
 
 def describe(turn):
@@ -82,14 +130,43 @@ def describe(turn):
     return "\n".join(parts)
 
 
+def is_correction(turns, i):
+    """A person's message directly after an assistant turn that matches a
+    correction phrasing. Tool results and interrupt markers in between are not
+    turns anyone spoke, so they do not break "directly after"."""
+    turn = turns[i]
+    if turn.speaker != "user" or NOT_TYPED.search(turn.text) or not CORRECTION.search(turn.text):
+        return False
+    spoken = [t for t in turns[:i] if t.speaker in ("user", "assistant", "brief")]
+    return bool(spoken) and spoken[-1].speaker == "assistant"
+
+
+def thread_candidates(ref, turns):
+    """The Candidates in one transcript's turns. A subagent's briefs carry the
+    speaker "brief", so they are never corrections."""
+    found = []
+    for i, turn in enumerate(turns):
+        before = None
+        for signal, events in ((HOOK_BLOCK, turn.hook_blocks), (DENIAL, turn.denials)):
+            for event in events:
+                if before is None:
+                    before = next((describe(t) for t in reversed(turns[:i])
+                                   if t.speaker == "assistant"), "")
+                after = next((t.text for t in turns[i + 1:] if t.speaker == "user"), "")
+                found.append(Candidate(signal, ref, turn.position,
+                                       grouping_key(event, denial=signal == DENIAL),
+                                       clip(before), clip(event["reason"]), clip(after)))
+        if is_correction(turns, i):
+            before = next(describe(t) for t in reversed(turns[:i]) if t.speaker == "assistant")
+            after = next((t.text for t in turns[i + 1:] if t.speaker == "user"), "")
+            found.append(Candidate(CORRECTION_SIGNAL, ref, turn.position, None,
+                                   clip(before), clip(turn.text), clip(after)))
+    return found
+
+
 def find_candidates(sessions):
     found = []
     for session in sessions:
-        turns = session.turns
-        for i, turn in enumerate(turns):
-            for block in turn.hook_blocks:
-                before = next((describe(t) for t in reversed(turns[:i]) if t.speaker == "assistant"), "")
-                after = next((t.text for t in turns[i + 1:] if t.speaker == "user"), "")
-                found.append(Candidate(HOOK_BLOCK, session.ref, turn.position, grouping_key(block),
-                                       clip(before), clip(block["reason"]), clip(after)))
+        for turns in (session.turns,) + tuple(session.subagents):
+            found += thread_candidates(session.ref, turns)
     return found

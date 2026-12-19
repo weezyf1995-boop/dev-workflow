@@ -27,7 +27,8 @@ from enhancer import judge as judges  # noqa: E402
 from enhancer import privacy  # noqa: E402
 from enhancer import run as cli  # noqa: E402
 from enhancer import sessions  # noqa: E402
-from test_enhancer_pass import NOW, WAIT_BLOCK, blocked_session  # noqa: E402
+from test_enhancer_pass import (NOW, WAIT_BLOCK, blocked_session, denial,  # noqa: E402
+                                subagent_records)
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -144,6 +145,64 @@ class VpsSessionsContractTests(TempTestCase):
         self.assertEqual(reading.unreadable, 1)
 
 
+class SignalContractTests(TempTestCase):
+    def read(self):
+        return sessions.VpsSessions(os.path.join(self.root, "projects")).read(None).sessions
+
+    def test_denials_come_from_the_cli_mark_or_its_refusal_text(self):
+        records = blocked_session(cwd="/srv/work/alpha")
+        records[2] = denial("call-1", "This command requires approval", 2, "/srv/work/alpha")
+        self.write_transcript(records, "marked.jsonl")
+        records = blocked_session(cwd="/srv/work/alpha")
+        records[2] = denial("call-1", "Permission to use Bash has been denied.", 2,
+                            "/srv/work/alpha", kind=None)
+        self.write_transcript(records, "unmarked.jsonl")
+        records = blocked_session(cwd="/srv/work/alpha")
+        records[2] = denial("call-1", "[Tool call interrupted]", 2, "/srv/work/alpha",
+                            kind="interrupted")
+        self.write_transcript(records, "interrupted.jsonl")
+
+        found = {s.ref.id: [d for t in s.turns for d in t.denials] for s in self.read()}
+
+        self.assertEqual(found["marked"], [{"tool": "Bash",
+                                            "command": "make all & sleep 45 && cat build.log",
+                                            "reason": "This command requires approval"}])
+        self.assertEqual(found["unmarked"][0]["reason"], "Permission to use Bash has been denied.")
+        self.assertEqual(found["interrupted"], [])
+
+    def test_subagent_transcripts_are_read_into_their_parent_with_briefs(self):
+        parent = self.write_transcript(blocked_session(), "parent.jsonl")
+        folder = os.path.join(os.path.splitext(parent)[0], "subagents")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "agent-a0001.jsonl"), "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in subagent_records(blocked_session())))
+        with open(os.path.join(folder, "agent-a0002.jsonl"), "w") as f:
+            f.write("{not json\n")
+
+        [session] = self.read()
+
+        [turns] = session.subagents
+        self.assertEqual([t.speaker for t in turns],
+                         ["brief", "assistant", "tool", "assistant", "brief"])
+        self.assertEqual(turns[2].position, "agent-a0001:3")
+        self.assertEqual(len(turns[2].hook_blocks), 1)
+
+    def test_denial_grouping_key_keeps_only_vocabulary_and_built_in_tools(self):
+        for tool, reason, key in (
+                ("Bash", "A variable in this command can't be checked: $ACME_TOKEN",
+                 "Bash: denied A variable in this command"),
+                ("Bash", "cp in '/srv/acme/x.md' needs approval. The path is outside",
+                 "Bash: denied in needs approval The path"),
+                ("mcp__acme__lookup", "Permission to use mcp__acme__lookup has been denied.",
+                 "mcp tool: denied"),
+                ("Bash", "Permission for this action was denied by the auto mode classifier. "
+                 "Reason: acme", "Bash: denied by the auto mode classifier"),
+                ("AcmeTool", "AcmeCorp says no", "tool: denied no")):
+            with self.subTest(reason):
+                self.assertEqual(candidates.grouping_key({"tool": tool, "reason": reason},
+                                                         denial=True), key)
+
+
 class PrivacyTests(unittest.TestCase):
     EXCERPT = "one two three four five six seven eight nine ten"
 
@@ -194,6 +253,17 @@ class RealJudgeTests(TempTestCase):
         prompt = judges.judge_prompt(self.candidate(), [("waited in the shell", "Waited.")])
         for part in ("before text", "block text", "after text", "- waited in the shell: Waited."):
             self.assertIn(part, prompt)
+
+    def test_every_signal_has_its_event_line(self):
+        self.assertEqual(set(judges.EVENTS), set(candidates.SIGNALS))
+
+    def test_judge_prompt_names_what_happened_for_each_signal(self):
+        for signal, words in (("hook block", "A hook refused"),
+                              ("permission denial", "denied one of the agent's tool calls"),
+                              ("correction", "may be correcting the agent")):
+            with self.subTest(signal):
+                prompt = judges.judge_prompt(self.candidate()._replace(signal=signal), [])
+                self.assertIn(words, prompt)
 
     def test_verdict_replies_parse_and_bad_ones_raise(self):
         verdict = judges.parse_verdict('Here:\n```json\n{"verdict": "real", "description": "d", '

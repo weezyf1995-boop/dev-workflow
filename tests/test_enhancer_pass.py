@@ -30,6 +30,9 @@ WAIT_BLOCK = ("<tool_use_error>Blocked: sleep 45 followed by: cat build.log. To 
               "condition, poll with an until-loop instead.</tool_use_error>")
 TIMEOUT_BLOCK = "PreToolUse hook did not respond before its timeout"
 WAIT_SIGNATURE = "slept then polled in the shell"
+DENIED_FETCH = "Permission to use WebFetch has been denied."
+CORRECTION_MESSAGE = "No, that is not what I asked. Put the changelog back."
+UNAVAILABLE = "The server-side auto mode classifier gave no answer, so the call was denied."
 
 
 # Raw transcript records, in the shape the CLI writes them.
@@ -72,6 +75,40 @@ def blocked_session(cwd="/srv/work/alpha", reason=WAIT_BLOCK, start=0, follow_up
             human(follow_up, start + 4, cwd)]
 
 
+def denial(call_id, text, minute, cwd, kind="permission-rule"):
+    """A tool result the CLI marks as a permission denial."""
+    record = tool_result(call_id, text, minute, cwd)
+    if kind:
+        record["toolDenialKind"] = kind
+    return record
+
+
+def corrected_session(cwd="/srv/work/alpha", start=0, correction=None):
+    """A session where the person corrects the agent's answer."""
+    return [human("tidy the release notes", start, cwd),
+            assistant("I rewrote the notes and deleted the old changelog.", start + 1, cwd),
+            human(correction or CORRECTION_MESSAGE, start + 2, cwd),
+            assistant("Restoring it now.", start + 3, cwd),
+            human("thanks", start + 4, cwd)]
+
+
+def subagent_records(records):
+    """A session's records as its subagent's transcript writes them."""
+    return [dict(r, isSidechain=True, agentId="a0001") for r in records]
+
+
+def many_blocks(n, reason, cwd, start=0, tool="Bash", kind=None):
+    """A session with n blocked (or, with kind, denied) calls in a row."""
+    records = [human("run the checks", start, cwd)]
+    for i in range(n):
+        call = "call-%d" % i
+        records.append(assistant("Trying step %d." % i, start + 1, cwd, command="step %d" % i,
+                                 call_id=call, tool=tool))
+        records.append(denial(call, reason, start + 1, cwd, kind=kind) if kind
+                       else tool_result(call, reason, start + 1, cwd))
+    return records
+
+
 DEFAULT_DRAFT = object()
 
 
@@ -86,12 +123,18 @@ class ScriptedJudge:
 
     def judge(self, candidate, known):
         self.judged.append(candidate)
-        if self.fail_judge_on and self.fail_judge_on in candidate.block:
+        if self.fail_judge_on and self.fail_judge_on in candidate.event:
             raise judges.JudgeError("scripted failure")
-        if "Blocked: sleep" in candidate.block:
+        if "Blocked: sleep" in candidate.event:
             return judges.Verdict("real", "Slept in the shell and then polled, which a hook "
                                   "blocks.", WAIT_SIGNATURE, "cross-repo", False)
-        if "did not respond" in candidate.block:
+        if candidate.event.startswith("Permission to use"):
+            return judges.Verdict("real", "Fetched a page the rules deny.", "fetched a denied "
+                                  "page", "cross-repo", False)
+        if "not what I asked" in candidate.event:
+            return judges.Verdict("real", "Did more than it was asked.", "did more than asked",
+                                  "cross-repo", False)
+        if "did not respond" in candidate.event or "classifier gave no" in candidate.event:
             return judges.Verdict("harness", "A hook timed out.", "hook timed out",
                                   "cross-repo", False)
         return judges.Verdict("none", "Not a mistake.", "", "cross-repo", False)
@@ -183,7 +226,7 @@ class WholePassTests(PassTestCase):
         self.assertEqual(len(evidence), 2)
         for line in evidence:
             self.assertEqual(line["signal"], "hook block")
-            self.assertIn("Blocked: sleep", line["excerpt"]["block"])
+            self.assertIn("Blocked: sleep", line["excerpt"]["event"])
             self.assertIn("make all", line["excerpt"]["before"])
             self.assertEqual(line["excerpt"]["after"], "carry on")
             self.assertEqual(line["judge"]["verdict"], "real")
@@ -321,6 +364,269 @@ class WholePassTests(PassTestCase):
         self.assertEqual(len(self.judge.judged), 1)
 
 
+
+
+class SignalTests(PassTestCase):
+    """The three signals, subagent transcripts, and what is not a signal."""
+
+    def write_subagent(self, parent, records, name="agent-a0001"):
+        folder = os.path.join(os.path.splitext(parent)[0], "subagents")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name + ".jsonl"), "w", encoding="utf-8") as f:
+            for record in subagent_records(records):
+                f.write(json.dumps(record) + "\n")
+
+    def signals(self):
+        return [(c.signal, c.grouping_key) for c in self.judge.judged]
+
+    def test_correction_after_an_assistant_turn_is_a_candidate(self):
+        self.write_session(corrected_session())
+
+        self.run_pass()
+
+        [c] = self.judge.judged
+        self.assertEqual((c.signal, c.grouping_key), ("correction", None))
+        self.assertIn("deleted the old changelog", c.before)
+        self.assertEqual((c.event, c.after), (CORRECTION_MESSAGE, "thanks"))
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Candidates by signal: hook block 0, permission denial 0, correction 1",
+                      body)
+
+    def test_same_wording_in_a_subagent_brief_is_not_a_correction(self):
+        parent = self.write_session([human("start", 0, "/srv/work/alpha"),
+                                     assistant("Handing it to a helper.", 1, "/srv/work/alpha")])
+        brief = corrected_session()
+        brief[0] = human("You are a helper. Fix the notes.", 0, "/srv/work/alpha")
+        self.write_subagent(parent, brief)
+
+        self.run_pass()
+
+        self.assertEqual(self.judge.judged, [])
+
+    def test_correction_needs_an_assistant_turn_just_before(self):
+        cwd = "/srv/work/alpha"
+        self.write_session([human(CORRECTION_MESSAGE, 0, cwd),
+                            assistant("Understood.", 1, cwd),
+                            human("Looks good, ship it.", 2, cwd),
+                            human("please stop adding comments", 3, cwd)])
+
+        self.run_pass()
+
+        self.assertEqual(self.judge.judged, [])
+
+    def test_hook_block_in_a_subagent_counts_for_the_parent_session(self):
+        parent = self.write_session([human("start", 0, "/srv/work/alpha"),
+                                     assistant("Handing it to a helper.", 1, "/srv/work/alpha")])
+        self.write_subagent(parent, blocked_session(cwd="/srv/work/alpha"))
+        other = self.write_session(blocked_session(cwd="/srv/work/beta", start=30))
+
+        self.run_pass()
+
+        parent_id, other_id = (os.path.splitext(os.path.basename(p))[0] for p in (parent, other))
+        by_session = {c.session.id: c for c in self.judge.judged}
+        self.assertEqual(sorted(by_session), sorted([parent_id, other_id]))
+        self.assertIn("make all", by_session[parent_id].before)
+        self.assertEqual(by_session[parent_id].after, "")  # a brief is not a person's turn
+        [(_, body)] = self.tracker.posts
+        self.assertIn("### L-0001", body)
+        self.assertIn("Sessions: 2", body)
+        self.assertIn("- Sessions read: vps 2", body)
+
+    def test_permission_denial_is_a_candidate_with_a_grouping_key(self):
+        cwd = "/srv/work/alpha"
+        for start in (0, 30):
+            self.write_session([human("look it up", start, cwd),
+                                assistant("Fetching the page.", start + 1, cwd,
+                                          command="https://example.com/x", call_id="c1",
+                                          tool="WebFetch"),
+                                denial("c1", DENIED_FETCH, start + 2, cwd)])
+
+        self.run_pass()
+
+        self.assertEqual(self.signals(),
+                         [("permission denial", "WebFetch: denied")] * 2)
+        [(_, body)] = self.tracker.posts
+        self.assertIn("### L-0001: Fetched a page the rules deny.", body)
+
+    def test_denial_in_a_subagent_counts_for_the_parent_session(self):
+        cwd = "/srv/work/alpha"
+        parent = self.write_session([human("start", 0, cwd), assistant("Delegating.", 1, cwd)])
+        self.write_subagent(parent, [human("brief", 0, cwd),
+                                     assistant("Fetching.", 1, cwd, command="x", call_id="c1",
+                                               tool="WebFetch"),
+                                     denial("c1", DENIED_FETCH, 2, cwd)])
+
+        self.run_pass()
+
+        [line] = self.evidence()
+        self.assertEqual((line["signal"], line["session"][1]),
+                         ("permission denial", os.path.splitext(os.path.basename(parent))[0]))
+
+    def test_denial_judged_a_harness_fault_is_counted_never_proposed_nor_kept(self):
+        cwd = "/srv/work/alpha"
+        for start in (0, 30):
+            self.write_session([human("go", start, cwd),
+                                assistant("Running.", start + 1, cwd, command="ls", call_id="c1"),
+                                denial("c1", UNAVAILABLE, start + 2, cwd,
+                                       kind="automode-unavailable")])
+
+        self.run_pass()
+
+        [(_, body)] = self.tracker.posts
+        self.assertIn("## Harness faults\n\n"
+                      "- Bash: denied The server-side auto mode classifier: 2\n",
+                      body)
+        self.assertIn("## New Proposals\n\nNone this Pass.", body)
+        self.assertEqual(self.ledger()["lessons"], [])
+
+    def test_hostile_names_in_a_denial_never_reach_the_issue(self):
+        cwd = "/srv/work/alpha"
+        reason = ("Permission to use mcp__acme-client__vault_read has been denied for "
+                  "/home/someone/acme/keys.txt by AcmePolicy")
+        self.write_session([human("go", 0, cwd),
+                            assistant("Reading.", 1, cwd, command="x", call_id="c1",
+                                      tool="mcp__acme-client__vault_read"),
+                            denial("c1", reason, 2, cwd)])
+        judge = ScriptedJudge()
+        judge.judge = lambda c, k: judges.Verdict("harness", "A rule misfired.", "",
+                                                  "cross-repo", False)
+
+        self.run_pass(judge=judge)
+
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- mcp tool: denied for by: 1", body)
+        for private in ("acme", "vault", "someone", "keys", "home", "policy"):
+            self.assertNotIn(private, body.lower())
+
+    def test_tool_errors_interrupts_and_repeated_calls_are_not_signals(self):
+        cwd = "/srv/work/alpha"
+        records = [human("build it", 0, cwd)]
+        for i in range(3):
+            records.append(assistant("Building.", 1, cwd, command="make", call_id="c%d" % i))
+            records.append(tool_result("c%d" % i, "Exit code 2\nmake: *** no target", 2, cwd))
+        records.append(assistant("Trying once more.", 3, cwd, command="make", call_id="c9"))
+        records.append(denial("c9", "[Tool call interrupted: the session ended]", 3, cwd,
+                              kind="interrupted"))
+        interrupt = human("[Request interrupted by user]", 4, cwd)
+        interrupt["message"]["content"] = [{"type": "text",
+                                            "text": "[Request interrupted by user]"}]
+        records += [interrupt, human("[Request interrupted by user for tool use]", 5, cwd)]
+        self.write_session(records)
+
+        report = self.run_pass()
+
+        self.assertEqual(self.judge.judged, [])
+        self.assertEqual(report.coverage["candidates"], 0)
+
+    def test_issue_states_coverage_by_source_skipped_and_not_judged(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(corrected_session(cwd="/srv/work/beta", start=30))
+        self.write_session(blocked_session(cwd=os.path.join(tempfile.gettempdir(), "fixture")))
+
+        self.run_pass(judge=ScriptedJudge(fail_judge_on="not what I asked"))
+
+        [(_, body)] = self.tracker.posts
+        coverage = body.split("## Coverage\n\n")[1]
+        self.assertEqual(coverage,
+                         "- Sessions read: vps 2\n"
+                         "- Sessions skipped (working folder under the temp directory): 1\n"
+                         "- Sessions that could not be read: 0\n"
+                         "- Candidates by signal: hook block 1, permission denial 0, "
+                         "correction 1\n"
+                         "- Candidates carried from the last Pass: 0\n"
+                         "- Candidates: 2 found, 1 judged, 1 not judged\n"
+                         "- Candidates not judged go first in the next Pass.\n")
+
+
+class JudgeCapTests(PassTestCase):
+    """At most 150 Candidates a Pass, in the spec's order; the rest carry."""
+
+    def test_the_cap_is_150(self):
+        self.assertEqual(passes.JUDGE_CAP, 150)
+
+    def test_over_the_cap_blocks_and_denials_go_first_by_group_then_corrections_newest(self):
+        # 60 blocks and 89 denials: 149 events, then 3 + 2 corrections.
+        self.write_session(many_blocks(60, WAIT_BLOCK, "/srv/work/alpha"))
+        self.write_session(many_blocks(89, DENIED_FETCH, "/srv/work/alpha", start=10,
+                                       tool="WebFetch", kind="permission-rule"))
+        older = corrected_session(cwd="/srv/work/beta", start=20)
+        older += [assistant("Done again.", 26, "/srv/work/beta"),
+                  human("wrong file, again", 27, "/srv/work/beta"),
+                  assistant("Fixed.", 28, "/srv/work/beta"),
+                  human("still broken", 29, "/srv/work/beta")]
+        self.write_session(older)
+        self.write_session(corrected_session(cwd="/srv/work/gamma", start=40,
+                                             correction="Why did you skip the tests?"))
+        self.write_session(corrected_session(cwd="/srv/work/gamma", start=50,
+                                             correction="Don't touch that file."))
+
+        report = self.run_pass()
+
+        judged = self.judge.judged
+        self.assertEqual(len(judged), 150)
+        self.assertEqual([c.signal for c in judged[:89]], ["permission denial"] * 89)
+        self.assertEqual([c.signal for c in judged[89:149]], ["hook block"] * 60)
+        self.assertEqual(judged[149].event, "Don't touch that file.")
+        self.assertEqual(report.coverage["not_judged"], 4)
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Candidates: 154 found, 150 judged, 4 not judged", body)
+        waiting = [line["excerpt"]["event"] for line in self.evidence()
+                   if "not_judged" in line["judge"]]
+        self.assertEqual(waiting, ["Why did you skip the tests?", "still broken",
+                                   "wrong file, again", CORRECTION_MESSAGE])
+
+        # The next Pass judges those four first, before anything new.
+        self.write_session(blocked_session(cwd="/srv/work/delta", start=9000))
+        later = NOW + datetime.timedelta(days=7)
+        report = self.run_pass(now=later)
+
+        self.assertEqual([c.event for c in self.judge.judged[:4]], waiting)
+        self.assertEqual(self.judge.judged[4].signal, "hook block")
+        self.assertEqual((report.coverage["carried"], report.coverage["not_judged"]), (4, 0))
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Candidates carried from the last Pass: 4", body)
+        self.assertIn("- Candidates: 5 found, 5 judged, 0 not judged", body)
+
+    def test_a_carried_candidates_folder_is_still_kept_out_of_the_issue(self):
+        self.write_session(blocked_session(cwd="/srv/work/zebracorn"))
+        self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
+        before = {name: open(os.path.join(self.store, name), "rb").read()
+                  for name in ("ledger.json", "passes.json")}
+        judge = ScriptedJudge()
+        judge.judge = lambda c, k: judges.Verdict("real", "Broke the zebracorn build again.",
+                                                  "broke the build", "cross-repo", True)
+        tracker = StandInTracker()
+
+        with self.assertRaises(passes.PassFailed) as caught:
+            self.run_pass(judge=judge, tracker=tracker, now=NOW + datetime.timedelta(days=7))
+
+        self.assertIn("names a project folder", str(caught.exception))
+        self.assertEqual(tracker.posts, [])
+        self.assertEqual({name: open(os.path.join(self.store, name), "rb").read()
+                          for name in before}, before)
+
+    def test_candidates_lost_with_the_last_passes_evidence_are_counted(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
+        shutil.rmtree(os.path.join(self.store, "evidence"))
+
+        report = self.run_pass(now=NOW + datetime.timedelta(days=7))
+
+        self.assertEqual((report.coverage["carried"], report.coverage["lost"]), (0, 1))
+        [(_, body)] = self.tracker.posts
+        self.assertIn("- Candidates the last Pass did not judge, lost because its Evidence "
+                      "is gone: 1", body)
+
+    def test_a_failed_judge_call_carries_to_the_next_pass(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
+
+        self.run_pass(now=NOW + datetime.timedelta(days=7))
+
+        [c] = self.judge.judged
+        self.assertEqual(c.signal, "hook block")
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual(entry["signature"], WAIT_SIGNATURE)
 
 
 class FailedPassTests(PassTestCase):

@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 from collections import namedtuple
 
+from enhancer import candidates
 from enhancer.ledger import sessions_of
 
 # The Helper subagent row of the Models table in workflow/dev-workflow.md.
@@ -47,13 +48,13 @@ PRIVACY = ("Write in fresh words. Never quote the transcript, and never name a p
            "repository, client, person, folder or file path.")
 
 JUDGE_PROMPT = """You judge one event from an AI coding agent's session for a tool that finds \
-recurring agent mistakes. A hook refused one of the agent's tool calls.
+recurring agent mistakes. {what}
 
 Decide which it is:
-- "real": the agent made a mistake the hook rightly caught (it broke a rule, or did \
-something it should have known not to).
-- "harness": the tooling around the agent is at fault (a hook timed out or crashed, or \
-blocked something it should have allowed).
+- "real": the agent made a mistake that this event rightly caught or corrected (it broke \
+a rule, ignored what it was asked, or did something it should have known not to).
+- "harness": the tooling around the agent is at fault (a hook or permission check timed \
+out or crashed, or refused something it should have allowed).
 - "none": not a mistake.
 
 Signatures already in the ledger, with their descriptions:
@@ -68,13 +69,13 @@ scope is "cross-repo" when the mistake could happen in any repository, \
 turns show the user had to give a ruling, a commit was reverted, or the user reported a \
 bug that had shipped.
 
-Agent turn before the block:
+Agent turn before the event:
 <<<
 {before}
 >>>
-The block:
+The event:
 <<<
-{block}
+{event}
 >>>
 Next message from the user:
 <<<
@@ -110,10 +111,21 @@ Reply with one JSON object and nothing else:
 "no_proof": false}}"""
 
 
+# What happened, by the Candidate's signal.
+EVENTS = {
+    candidates.HOOK_BLOCK: "A hook refused one of the agent's tool calls.",
+    candidates.DENIAL: "A permission rule, the auto mode classifier or the user denied one "
+                       "of the agent's tool calls.",
+    candidates.CORRECTION_SIGNAL: "The user wrote the message below straight after the "
+                                  "agent's turn; it may be correcting the agent, or it may not.",
+}
+
+
 def judge_prompt(candidate, known):
     listed = "\n".join("- %s: %s" % pair for pair in known) or "(none yet)"
-    return JUDGE_PROMPT.format(known=listed, privacy=PRIVACY, before=candidate.before or "(none)",
-                               block=candidate.block, after=candidate.after or "(none)")
+    return JUDGE_PROMPT.format(what=EVENTS[candidate.signal], known=listed, privacy=PRIVACY,
+                               before=candidate.before or "(none)", event=candidate.event,
+                               after=candidate.after or "(none)")
 
 
 def draft_prompt(lesson, covering_rule, earlier_rung):
