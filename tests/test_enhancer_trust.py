@@ -19,6 +19,7 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 sys.path.insert(0, HERE)
 
+from enhancer import candidates as filters  # noqa: E402
 from enhancer import judge as judges  # noqa: E402
 from enhancer import measure as cli  # noqa: E402
 from enhancer import trust  # noqa: E402
@@ -26,8 +27,8 @@ from test_enhancer_pass import (CORRECTION_MESSAGE, NOW, WAIT_BLOCK,  # noqa: E4
                                 blocked_session, corrected_session)
 
 
-def labelled_candidate(event, label, n=1):
-    return {"signal": "hook block", "session": ["vps", "s-%d" % n], "position": n,
+def labelled_candidate(event, label, n=1, signal="hook block"):
+    return {"signal": signal, "session": ["vps", "s-%d" % n], "position": n,
             "grouping_key": "Bash: blocked", "before": "Running it.", "event": event,
             "after": "", "label": label}
 
@@ -59,6 +60,20 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(score.real_precision, 1.0)
         self.assertEqual(score.failed_calls, 1)
 
+    def test_real_verdicts_are_counted_right_and_wrong_for_each_signal(self):
+        labelled = trust.LabelledSet(
+            [labelled_candidate("a", "real", 11, "hook block"),
+             labelled_candidate("b", "harness", 12, "hook block"),
+             labelled_candidate("c", "none", 13, "correction"),
+             labelled_candidate("d", "real", 14, "correction"),
+             labelled_candidate("e", "none", 15, "correction")], [])
+        score = trust.score(labelled, ["real", "real", "real", "none", "real"], {})
+        self.assertEqual(score.real_by_signal, {"hook block": {"right": 1, "wrong": 1},
+                                                "permission denial": {"right": 0, "wrong": 0},
+                                                "correction": {"right": 0, "wrong": 2}})
+        # Places in the labelled set's list, counting from 0.
+        self.assertEqual(score.wrong_real, [1, 2, 4])
+
     def test_a_marked_mistake_is_found_when_a_real_verdict_falls_on_one_of_its_positions(self):
         labelled = self.labelled(["real"], marks=((3, 4), (9,), (12,)))
         score = trust.score(labelled, ["real"], {"one": {4, 12, 20}})
@@ -66,8 +81,9 @@ class ScoringTests(unittest.TestCase):
         self.assertAlmostEqual(score.mistakes_found, 2 / 3)
 
     def test_worst_score_is_kept_for_each_bar_on_its_own(self):
-        runs = [trust.Score(0.9, 0.5, 10, 9, 4, 2, 0), trust.Score(0.7, 0.75, 10, 7, 4, 3, 1),
-                trust.Score(0.8, 1.0, 10, 8, 4, 4, 0)]
+        runs = [trust.Score(0.9, 0.5, 10, 9, 4, 2, 0, {}, []),
+                trust.Score(0.7, 0.75, 10, 7, 4, 3, 1, {}, []),
+                trust.Score(0.8, 1.0, 10, 8, 4, 4, 0, {}, [])]
         self.assertEqual(trust.worst(runs), (0.7, 0.5))
 
     def test_the_bars_are_sixty_percent_and_half_and_both_are_required(self):
@@ -87,7 +103,8 @@ class GateTests(unittest.TestCase):
 
     def write(self, **fields):
         result = dict(format=trust.FORMAT, model=judges.JUDGE_MODEL, effort=judges.JUDGE_EFFORT,
-                      real_precision=0.8, mistakes_found=0.6)
+                      real_precision=0.8, mistakes_found=0.6,
+                      fingerprints=trust.fingerprints())
         result.update(fields)
         with open(os.path.join(self.store, trust.RESULT_FILE), "w") as f:
             json.dump(result, f)
@@ -126,6 +143,12 @@ class GateTests(unittest.TestCase):
         reason = self.refusal()
         self.assertIn("real verdicts", reason)
         self.assertIn("marked mistakes", reason)
+
+    def test_a_result_with_no_fingerprints_or_malformed_ones_is_refused(self):
+        for held in (None, "abc", {}, {"judge_prompt": trust.fingerprints()["judge_prompt"]}):
+            with self.subTest(held=held):
+                self.write(fingerprints=held)
+                self.assertIn("measure the Judge again", self.refusal())
 
 
 class VaryingJudge:
@@ -207,6 +230,11 @@ class MeasureTests(MeasureTestCase):
         self.assertEqual([r["real_precision"] for r in result["per_run"]], [1.0, 0.5, 1.0])
         self.assertEqual([r["mistakes_found"] for r in result["per_run"]], [1.0, 0.5, 0.5])
         self.assertEqual((result["real_precision"], result["mistakes_found"]), (0.5, 0.5))
+        # The decoy, second in the set, is called real on the second run only.
+        self.assertEqual([r["wrong_real"] for r in result["per_run"]], [[], [1], []])
+        self.assertEqual([r["real_by_signal"]["hook block"] for r in result["per_run"]],
+                         [{"right": 1, "wrong": 0}, {"right": 1, "wrong": 1},
+                          {"right": 1, "wrong": 0}])
         self.assertEqual(result["labelled_set"], {"candidates": 2, "sessions": 2, "marked": 2})
         self.assertEqual(result["measured_at"], NOW.isoformat())
         self.assertEqual(result["format"], trust.FORMAT)
@@ -257,6 +285,90 @@ class MeasureTests(MeasureTestCase):
         with self.assertRaises(trust.MeasureFailed):
             trust.measure(self.store, Broken(), "m", "e", NOW)
         self.assertEqual(self.result(), before)
+
+
+class ChangeTests(MeasureTestCase):
+    """A result stops being trusted when what it scored changes, and is
+    trusted again once the measure has run again."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_set(candidates=[labelled_candidate(WAIT_BLOCK, "real", 1)])
+        self.measure()
+
+    def measure(self, judge=None):
+        trust.measure(self.store, judge or VaryingJudge(), "m", "e", NOW)
+
+    def refusal(self):
+        return trust.refusal(self.store, "m", "e")
+
+    def changed_filter(self, old, new):
+        """The Filter's code on disk with one edit, as a commit would make it."""
+        with open(trust.FILTER_CODE, encoding="utf-8") as f:
+            code = f.read()
+        self.assertIn(old, code)
+        path = os.path.join(self.root, "candidates.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code.replace(old, new))
+        return mock.patch.object(trust, "FILTER_CODE", path)
+
+    def shorter_excerpts(self):
+        return self.changed_filter("\nEXCERPT_CHARS = %d\n" % filters.EXCERPT_CHARS,
+                                   "\nEXCERPT_CHARS = 90\n")
+
+    def assertRefusedUntilMeasured(self, needle):
+        self.assertIn(needle, self.refusal())
+        self.measure()
+        self.assertIsNone(self.refusal())
+
+    def test_an_unchanged_judge_and_filter_are_trusted(self):
+        self.assertIsNone(self.refusal())
+
+    def test_a_changed_excerpt_length_is_refused_until_the_next_measure(self):
+        with self.shorter_excerpts():
+            self.assertRefusedUntilMeasured("Filter code has changed")
+
+    def test_a_changed_judge_prompt_is_refused_until_the_next_measure(self):
+        with mock.patch.object(judges, "JUDGE_PROMPT", judges.JUDGE_PROMPT + "\nBe strict."):
+            self.assertRefusedUntilMeasured("Judge prompt has changed")
+
+    def test_the_words_the_judge_prompt_fills_in_count_as_the_prompt(self):
+        with mock.patch.object(judges, "PRIVACY", "Name nobody."):
+            self.assertIn("Judge prompt has changed", self.refusal())
+        for signal in judges.EVENTS:
+            with self.subTest(signal=signal), \
+                    mock.patch.dict(judges.EVENTS, {signal: "Something happened."}):
+                self.assertIn("Judge prompt has changed", self.refusal())
+
+    def test_a_cut_made_while_filling_in_the_prompt_counts_as_the_prompt(self):
+        fill = judges.judge_prompt
+        cuts = {
+            "before": lambda c, known: fill(c._replace(before=c.before[:1400]), known),
+            "event": lambda c, known: fill(c._replace(event=c.event[:1400]), known),
+            "after": lambda c, known: fill(c._replace(after=c.after[:1400]), known),
+            "known": lambda c, known: fill(c, known[-20:])}
+        for part, cut in cuts.items():
+            with self.subTest(part=part), mock.patch.object(judges, "judge_prompt", cut):
+                self.assertIn("Judge prompt has changed", self.refusal())
+
+    def test_the_prompts_the_measure_does_not_score_are_free_to_change(self):
+        for name in ("MATCH_PROMPT", "DRAFT_PROMPT", "COUNT_ROUNDS_PROMPT", "AGAIN"):
+            with self.subTest(prompt=name), mock.patch.object(judges, name, "Changed."):
+                self.assertIsNone(self.refusal())
+
+    def test_an_edit_made_while_the_measure_runs_is_not_vouched_for(self):
+        """The fingerprints are taken before the first Judge call."""
+        edit = self.shorter_excerpts()
+
+        class EditedMeanwhile(VaryingJudge):
+            def judge(self, candidate, known):
+                if not self.calls:
+                    edit.start()
+                return super().judge(candidate, known)
+
+        self.addCleanup(edit.stop)
+        self.measure(EditedMeanwhile())
+        self.assertIn("Filter code has changed", self.refusal())
 
 
 class CommandLineTests(MeasureTestCase):

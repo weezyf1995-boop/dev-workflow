@@ -5,8 +5,9 @@ it costs model calls. It reads the labelled set from the private store, makes
 RUNS full runs of the Judge over it, keeps the worst score for each Bar on its
 own, and writes the result file beside the set. A Pass begins with
 refusal(): it fails with the reason when there is no result, when the result
-was made with another model or effort than the pinned ones, or when either
-score is under its Bar.
+was made with another model or effort than the pinned ones, when the Judge prompt or
+the Filter code has changed since it was made, or when either score is under
+its Bar.
 
 The two Bars, both required:
   real_precision: of the labelled Candidates the Judge calls real, the share
@@ -27,16 +28,20 @@ The labelled set is <store>/labelled/set.json, a JSON object:
       the transcript, or "<subagent transcript name>:<line>" for a subagent's.
 
 The result file, <store>/judge-result.json, is this module's own format and
-holds no labelled text: format, measured_at, model, effort, runs, the worst
-real_precision and mistakes_found, each run's scores and counts, and the
-labelled set's size. Both live outside the repository.
+holds no labelled text: format, measured_at, model, effort, fingerprints (what
+fingerprints() returned as the measure began), runs, the worst real_precision
+and mistakes_found, each run's Score (its scores and counts, its real verdicts
+right and wrong for each signal, and the places in the set of the wrong ones),
+and the labelled set's size. Both live outside the repository.
 """
 import datetime
+import hashlib
 import json
 import os
 from collections import namedtuple
 
 from enhancer import candidates as filters
+from enhancer import judge as judges
 from enhancer import ledger as ledgers
 from enhancer import sessions
 from enhancer.judge import VERDICTS, JudgeError
@@ -52,6 +57,7 @@ LABELLED_FOLDER = "labelled"
 SET_FILE = "set.json"
 SESSIONS_FOLDER = "sessions"
 SESSION_KIND = "labelled"
+FILTER_CODE = filters.__file__
 
 # A labelled Candidate is the Filter's dict plus its label; marks is one set
 # of positions per marked mistake; session is the Session read from the
@@ -59,7 +65,7 @@ SESSION_KIND = "labelled"
 LabelledSet = namedtuple("LabelledSet", "candidates sessions")
 LabelledSession = namedtuple("LabelledSession", "name session marks")
 Score = namedtuple("Score", "real_precision mistakes_found called_real called_real_right "
-                            "marked found failed_calls")
+                            "marked found failed_calls real_by_signal wrong_real")
 
 
 class MeasureFailed(Exception):
@@ -71,17 +77,29 @@ def score(labelled, verdicts, real_positions, session_failures=0):
     Candidate, in order (None for a failed call); real_positions maps each
     labelled session's name to the positions of the Candidates it called real
     there; session_failures counts failed calls on those sessions' Candidates,
-    which count as not real."""
-    labels = [c["label"] for c in labelled.candidates]
-    called = [label for label, verdict in zip(labels, verdicts) if verdict == "real"]
-    right = called.count("real")
+    which count as not real. real_by_signal counts the right and wrong real
+    verdicts of each signal; wrong_real lists the wrong ones by their place in
+    the set's "candidates" list, counting from 0."""
+    by_signal = {signal: {"right": 0, "wrong": 0} for signal in filters.SIGNALS}
+    wrong_real = []
+    for place, (c, verdict) in enumerate(zip(labelled.candidates, verdicts)):
+        if verdict != "real":
+            continue
+        if c["label"] == "real":
+            by_signal[c["signal"]]["right"] += 1
+        else:
+            by_signal[c["signal"]]["wrong"] += 1
+            wrong_real.append(place)
+    right = sum(counts["right"] for counts in by_signal.values())
+    called = right + len(wrong_real)
     marked = found = 0
     for s in labelled.sessions:
         hits = real_positions.get(s.name, set())
         marked += len(s.marks)
         found += sum(1 for positions in s.marks if positions & hits)
-    return Score(right / len(called) if called else 0.0, found / marked if marked else 0.0,
-                 len(called), right, marked, found, verdicts.count(None) + session_failures)
+    return Score(right / called if called else 0.0, found / marked if marked else 0.0,
+                 called, right, marked, found, verdicts.count(None) + session_failures,
+                 by_signal, wrong_real)
 
 
 def worst(runs):
@@ -101,6 +119,55 @@ def under_bars(real_precision, mistakes_found):
     return reasons
 
 
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fingerprints():
+    """What a measure vouches for besides the model and effort, one hash each.
+
+    judge_prompt: the Judge prompt as judge_prompt() writes it for stand-in
+        Candidates, one of each signal, with every blank filled and with every
+        blank empty. So it moves with any words the prompt fills in, and not
+        with the match, draft and count rounds prompts, which no measure scores.
+    filter_code: the Filter's source file. Any edit counts, even a comment:
+        a needless measure is cheaper than a score that no longer holds.
+
+    Not covered: how sessions.py reads a transcript, how a Judge reply is
+    parsed, and the labelled set itself.
+    """
+    # Long enough that a cut made while the prompt is filled in shows up too.
+    long_text = " ".join(str(n) for n in range(5000))
+    known = [("signature %d" % n, "Description %d." % n) for n in range(200)]
+    prompts = []
+    for signal in filters.SIGNALS:
+        full = filters.Candidate(signal, None, 0, None, *[long_text] * 3)
+        prompts.append(judges.judge_prompt(full, known))
+        prompts.append(judges.judge_prompt(full._replace(before="", after=""), []))
+    with open(FILTER_CODE, "rb") as f:
+        code = f.read()
+    return {"judge_prompt": _digest(json.dumps(prompts).encode("utf-8")),
+            "filter_code": _digest(code)}
+
+
+def _fingerprint_refusal(held):
+    """The reason a result's fingerprints do not vouch for today's Judge
+    prompt and Filter code, or None when they do."""
+    if not isinstance(held, dict):
+        held = {}
+    now = fingerprints()
+    if any(not isinstance(held.get(part), str) for part in now):
+        return ("the Judge result does not say which Judge prompt and Filter code it scored; "
+                "measure the Judge again with enhancer/measure.py")
+    names = {"judge_prompt": "Judge prompt", "filter_code": "Filter code"}
+    changed = [names[part] for part in now if held[part] != now[part]]
+    if changed:
+        return ("the %s changed since the Judge was measured; measure the Judge again with "
+                "enhancer/measure.py"
+                % (" and the ".join(changed) + (" have" if len(changed) > 1 else " has")))
+    return None
+
+
 def _read_result(path):
     with open(path, encoding="utf-8") as f:
         result = json.load(f)
@@ -115,7 +182,8 @@ def _read_result(path):
 
 def refusal(store, model, effort):
     """Why a Pass may not trust the Judge that runs on model and effort, or
-    None when the result in the store clears both Bars with them."""
+    None when the result in the store clears both Bars with them and with
+    today's Judge prompt and Filter code."""
     path = os.path.join(store, RESULT_FILE)
     if not os.path.exists(path):
         return "no Judge result in the private store; measure the Judge with enhancer/measure.py"
@@ -126,6 +194,9 @@ def refusal(store, model, effort):
     if (result.get("model"), result.get("effort")) != (model, effort):
         return ("the Judge result was made with model %s, effort %s, not the pinned model %s, "
                 "effort %s" % (result.get("model"), result.get("effort"), model, effort))
+    refused = _fingerprint_refusal(result.get("fingerprints"))
+    if refused:
+        return refused
     reasons = under_bars(result["real_precision"], result["mistakes_found"])
     return "the Judge is under a Bar: %s" % "; ".join(reasons) if reasons else None
 
@@ -209,12 +280,15 @@ def measure(store, judge, model, effort, now, runs=RUNS):
     """Make `runs` full runs of the Judge (running on model and effort) over
     the store's labelled set, write the result file and return it. Raises
     MeasureFailed, and then writes nothing."""
+    # Taken before the first call: an edit made while the runs go on is not in
+    # the code they use, so the result must not vouch for it.
+    scored = fingerprints()
     labelled, found = load_set(store)
     scores = [_one_run(judge, labelled, found) for _ in range(runs)]
     real_precision, mistakes_found = worst(scores)
     result = {"format": FORMAT,
               "measured_at": now.astimezone(datetime.timezone.utc).isoformat(),
-              "model": model, "effort": effort, "runs": runs,
+              "model": model, "effort": effort, "fingerprints": scored, "runs": runs,
               "real_precision": real_precision, "mistakes_found": mistakes_found,
               "per_run": [s._asdict() for s in scores],
               "labelled_set": {"candidates": len(found), "sessions": len(labelled.sessions),

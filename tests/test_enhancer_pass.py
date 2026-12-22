@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -116,10 +117,11 @@ def many_blocks(n, reason, cwd, start=0, tool="Bash", kind=None):
 
 def trust_the_judge(store, **fields):
     """Write a Judge result to the store: by default one that clears both
-    Bars on the pinned model and effort, so the trust gate lets a Pass run."""
+    Bars on the pinned model and effort, with today's Judge prompt and Filter
+    code, so the trust gate lets a Pass run."""
     result = {"format": trust.FORMAT, "model": judges.JUDGE_MODEL,
               "effort": judges.JUDGE_EFFORT, "runs": 3, "real_precision": 0.8,
-              "mistakes_found": 0.6}
+              "mistakes_found": 0.6, "fingerprints": trust.fingerprints()}
     result.update(fields)
     os.makedirs(store, exist_ok=True)
     with open(os.path.join(store, trust.RESULT_FILE), "w", encoding="utf-8") as f:
@@ -1705,8 +1707,9 @@ class BackfillTests(PassTestCase):
 
 class TrustGateTests(PassTestCase):
     """A Pass begins with the trust gate: with no Judge result, one from
-    another model or effort, or a score under either Bar, it fails with the
-    reason, never calls the Judge, and posts and saves nothing."""
+    another model, effort, Judge prompt or Filter, or a score under either
+    Bar, it fails with the reason, never calls the Judge, and posts and saves
+    nothing."""
 
     def assertRefused(self, *needles):
         self.write_session(blocked_session())
@@ -1742,6 +1745,10 @@ class TrustGateTests(PassTestCase):
     def test_a_result_from_another_effort_is_refused(self):
         trust_the_judge(self.store, effort="low")
         self.assertRefused("effort low", "effort %s" % judges.JUDGE_EFFORT)
+
+    def test_a_result_from_before_a_judge_prompt_change_is_refused(self):
+        with mock.patch.object(judges, "JUDGE_PROMPT", judges.JUDGE_PROMPT + "\nBe strict."):
+            self.assertRefused("Judge prompt has changed", "enhancer/measure.py")
 
     def test_real_verdicts_under_their_bar_are_refused(self):
         trust_the_judge(self.store, real_precision=0.59)

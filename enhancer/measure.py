@@ -9,7 +9,9 @@ repository; without the flag the ENHANCER_STORE environment variable names it.
 
 Makes three full runs of the Judge on its pinned model and effort, keeps the
 worst score for each Bar, and writes judge-result.json, which every Pass reads
-first. It costs model calls, so it runs only by hand.
+first. It costs model calls, so it runs only by hand. Run it again after any
+change to the Judge prompt or to enhancer/candidates.py: until then every Pass
+refuses.
 
 Prints one line with the scores and whether they clear both Bars. Exits 0
 when the result was written (whatever the scores), 1 when the measure failed
