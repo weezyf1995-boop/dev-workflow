@@ -159,7 +159,7 @@ Claude does without being told:
 - Subagent briefs carry the ticket, the files or diff, and the checklist, never the conversation. A reviewer works to a budget of about 40 tool calls; at the budget it stops and reports what it has. Builders and reviewers report only what the coordinator acts on: verdict, Choices, pending rulings, tests run. The diff stays in the worktree.
 
 You do:
-- Weekly (schedule it with cron or launchd if you like): `python3 ~/.claude/scripts/context_report.py`. The report lists sessions by peak context, flags any past 200k, and shows the baseline before any work, the subagent share and the oversized outputs. It covers 7 days by default, or pass a number. Bring the output into a session and pick one rule to tighten; run it again after a heavy build.
+- Weekly (schedule it with cron or launchd if you like): `python3 ~/.claude/scripts/context_report.py`. The report lists sessions by peak context, flags any past 400k, and shows the baseline before any work, the subagent share and the oversized outputs. It covers 7 days by default, or pass a number. Bring the output into a session and pick one rule to tighten; run it again after a heavy build.
 - If the baseline (the "first" column) grows, run /context in a fresh session of that repo and cut what loads on every request: CLAUDE.md length, imports, MCP servers the repo doesn't use (/mcp), and unused skills or plugins.
 - /context costs about 50k tokens: its full output is saved into the conversation and re-sent with every later request. Read it, then /clear. Never run it mid-task in a session you mean to keep.
 

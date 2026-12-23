@@ -7,7 +7,7 @@ import glob, json, os, statistics, sys, datetime as dt
 from collections import defaultdict
 
 DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 7
-WARN, BIG = 200_000, 8_000
+WARN, BIG = 400_000, 8_000
 since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=DAYS)
 S = defaultdict(lambda: {"folder": "?", "start": None, "ctx": [], "sub": 0, "big": [], "seen": set()})
 TOOL_OF, BIG_BY_TOOL = {}, defaultdict(lambda: [0, 0])   # tool_use id -> name; name -> [count, chars]
