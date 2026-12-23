@@ -35,7 +35,7 @@ Commands in bold are ones only you can start; Claude stops and names them when t
 7. **/implement**, once, against the plan. It runs every wave to the end without stopping to ask; a ticket that needs your ruling parks and the rest carry on, and the final report opens with the rulings. Planning and the build share one coordinator session, so nothing switches models in between; builders are subagents on the high-risk or low-risk builder row, with the fallback row used only when the high-risk builder fails a ticket twice (all in the [model table](../workflow/dev-workflow.md#models)). In each ticket Claude names its feedback loop and works test-first with /tdd where that honestly fits.
 8. /code-review before every commit, with changeable-software's review checklist and codebase-design as the standards sources. Claude runs this itself; it's an instruction, not an enforced gate.
 
-Keep steps 2 to 5 in one session where it fits. Past 200k tokens, Claude relays to a fresh session at the next phase boundary; past 400k, at the next boundary of any kind. You never have to /compact or /clear: on a Mac a relay leaves you only Enter to press, and in the cloud it starts the next session as a one-off scheduled task, with nothing to press. Several specs can be ticketed before one /implement; Claude plans their tickets together and keeps specs that touch the same area from building at once.
+Keep steps 2 to 5 in one session where it fits. Past 400k tokens the session stops taking new work and Claude relays to a fresh one when you send `relay`. You never have to /compact or /clear: on a Mac a relay leaves you only Enter to press, and in the cloud it starts the next session as a one-off scheduled task, with nothing to press. Several specs can be ticketed before one /implement; Claude plans their tickets together and keeps specs that touch the same area from building at once.
 
 ## Waves: tickets in parallel
 
@@ -64,6 +64,6 @@ These defaults came from building a production app. A repo can tighten them with
 
 ## Keeping context small
 
-Every request re-sends the whole conversation, so cost grows with context size times the number of calls. The hooks in `scripts/context_guard.py` warn past 200k and 400k tokens and nudge Claude after any shell output over 8,000 characters. `scripts/context_report.py` shows, per session, the peak context, the setup cost before any work, and which tools produced the oversized outputs. Run it weekly and tighten one rule at a time. Claude keeps one task per session, filters shell output at the source, and briefs subagents with the ticket and the diff, never the conversation.
+Every request re-sends the whole conversation, so cost grows with context size times the number of calls. The hooks in `scripts/context_guard.py` stop new work past 400k tokens and nudge Claude after any shell output over 8,000 characters. `scripts/context_report.py` shows, per session, the peak context, the setup cost before any work, and which tools produced the oversized outputs. Run it weekly and tighten one rule at a time. Claude keeps one task per session, filters shell output at the source, and briefs subagents with the ticket and the diff, never the conversation.
 
 After the commit, Addy Osmani's six skills take over when the work is shipping, instrumenting, hardening, retiring or speeding something up.

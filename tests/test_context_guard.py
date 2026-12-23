@@ -42,8 +42,8 @@ def read_constants(path, names):
     return found
 
 
-_C = read_constants(GUARD, ("WARN", "HIGH", "OVERRIDE_SPAN", "BIG_OUTPUT"))
-WARN, HIGH, BIG_OUTPUT = _C["WARN"], _C["HIGH"], _C["BIG_OUTPUT"]
+_C = read_constants(GUARD, ("HIGH", "OVERRIDE_SPAN", "BIG_OUTPUT"))
+HIGH, BIG_OUTPUT = _C["HIGH"], _C["BIG_OUTPUT"]
 OVERRIDE_SPAN = _C["OVERRIDE_SPAN"]
 
 
@@ -114,13 +114,11 @@ class GuardTest(unittest.TestCase):
 
 
 class UserPromptSubmitTest(GuardTest):
-    def test_thresholds_are_sane(self):
-        self.assertLess(0, WARN)
-        self.assertLess(WARN, HIGH)
-
-    def test_below_warn_is_silent(self):
-        code, out, err = self.run_guard(self.prompt(WARN - 1))
-        self.assertEqual((code, out), (0, ""), err)
+    def test_below_the_stop_is_silent(self):
+        for tokens in (1, HIGH // 2, HIGH - 1):
+            with self.subTest(tokens=tokens):
+                code, out, err = self.run_guard(self.prompt(tokens))
+                self.assertEqual((code, out), (0, ""), err)
         self.assertEqual(self.state_files(), [])
 
     def test_no_usage_line_is_silent(self):
@@ -128,27 +126,10 @@ class UserPromptSubmitTest(GuardTest):
         d["transcript_path"] = os.path.join(self.tmp, "missing.jsonl")
         self.assertEqual(self.run_guard(d)[:2], (0, ""))
 
-    def test_warn_tier_relays_at_a_phase_boundary_once_per_session(self):
-        for tokens in (WARN, (WARN + HIGH) // 2, HIGH - 1):
-            with self.subTest(tokens=tokens):
-                session = f"warn-{tokens}"
-                first = self.run_json(self.prompt(tokens, session))
-                self.assertIn("relays", first["systemMessage"])
-                self.assertIn("phase boundary", first["systemMessage"])
-                ctx = first["hookSpecificOutput"]
-                self.assertEqual(ctx["hookEventName"], "UserPromptSubmit")
-                self.assertIn("relay.sh", ctx["additionalContext"])
-                self.assertIn("never mid-grill or mid-ticket", ctx["additionalContext"])
-                self.assertIn("task boundary", ctx["additionalContext"])
-
-                second = self.run_json(self.prompt(tokens, session))
-                self.assertEqual(second, {"systemMessage": first["systemMessage"]})
-
-    def test_no_tier_asks_the_user_to_compact(self):
-        for tokens in (WARN, HIGH):
-            with self.subTest(tokens=tokens):
-                first = self.run_json(self.prompt(tokens, f"no-compact-{tokens}"))
-                self.assertNotIn("/compact", json.dumps(first))
+    def test_the_stop_never_asks_the_user_to_compact(self):
+        self.assertNotIn("/compact", json.dumps(self.run_json(self.prompt(HIGH, "no-compact"))))
+        self.run_json(self.prompt(HIGH, "no-compact-ov", prompt="override"))
+        self.assertNotIn("/compact", json.dumps(self.run_json(self.prompt(HIGH, "no-compact-ov"))))
 
     def assert_blocked(self, out, tokens):
         self.assertEqual(out["decision"], "block")
@@ -209,14 +190,6 @@ class UserPromptSubmitTest(GuardTest):
         self.run_json(self.prompt(HIGH, "ov-a", prompt="override"))
         self.assert_blocked(self.run_json(self.prompt(HIGH, "ov-b")), HIGH)
 
-    def test_crossing_from_warn_to_high_stops(self):
-        self.assertIn("hookSpecificOutput", self.run_json(self.prompt(WARN, "cross")))
-        self.assert_blocked(self.run_json(self.prompt(HIGH, "cross")), HIGH)
-
-    def test_once_per_session_is_per_session(self):
-        self.assertIn("hookSpecificOutput", self.run_json(self.prompt(WARN, "a")))
-        self.assertIn("hookSpecificOutput", self.run_json(self.prompt(WARN, "b")))
-
     REPORTS = ("user_prompt_submit_report_local.json", "user_prompt_submit_report_cloud.json")
 
     def test_subagent_report_passes_the_stop_and_a_typed_prompt_does_not(self):
@@ -257,7 +230,7 @@ class UserPromptSubmitTest(GuardTest):
                 self.assert_blocked(self.run_json(self.prompt(HIGH, "typed", prompt=text)), HIGH)
 
     def test_subagent_prompt_is_silent_at_any_size(self):
-        for tokens in (WARN - 1, WARN, HIGH, HIGH * 2):
+        for tokens in (HIGH - 1, HIGH, HIGH * 2):
             with self.subTest(tokens=tokens):
                 d = self.prompt(tokens, agent_id="agent-7f3e", agent_type="general-purpose")
                 self.assertEqual(self.run_guard(d)[:2], (0, ""))
@@ -268,12 +241,13 @@ class UserPromptSubmitTest(GuardTest):
         side["isSidechain"] = True
         side["message"]["usage"].update(input_tokens=HIGH * 2)
         d = load_payload("user_prompt_submit.json")
-        d["transcript_path"] = self.transcript(WARN - 1, extra=[side])
+        d["transcript_path"] = self.transcript(HIGH - 1, extra=[side])
         self.assertEqual(self.run_guard(d)[:2], (0, ""))
 
     def test_state_stays_in_temp_home(self):
-        self.run_json(self.prompt(WARN, "s"))
-        self.assertEqual(self.state_files(), ["ctx-s-warn"])
+        self.run_json(self.prompt(HIGH, "s", prompt="override"))
+        self.run_json(self.prompt(HIGH, "s"))
+        self.assertEqual(self.state_files(), ["ctx-s-high", "ctx-s-override"])
 
 
 class PreToolUseTest(GuardTest):
@@ -285,7 +259,7 @@ class PreToolUseTest(GuardTest):
         return d
 
     def test_below_the_stop_is_silent(self):
-        for tokens in (WARN - 1, WARN, HIGH - 1):
+        for tokens in (HIGH // 2, HIGH - 1):
             with self.subTest(tokens=tokens):
                 self.assertEqual(self.run_guard(self.payload(tokens))[:2], (0, ""))
 
@@ -351,14 +325,14 @@ class PostToolUseTest(GuardTest):
 class SessionStartTest(GuardTest):
     def payload(self, **override):
         d = load_payload("session_start_resume.json")
-        d["transcript_path"] = self.transcript(WARN)
-        d.update(context_tokens=WARN, prompt_cache_likely_expired=True)
+        d["transcript_path"] = self.transcript(HIGH)
+        d.update(context_tokens=HIGH, prompt_cache_likely_expired=True)
         d.update(override)
         return d
 
     def test_cold_cache_warning_on_resume_and_fork(self):
         for source in ("resume", "fork"):
-            for tokens in (WARN, HIGH):
+            for tokens in (HIGH, HIGH * 2):
                 with self.subTest(source=source, tokens=tokens):
                     out = self.run_json(self.payload(source=source, context_tokens=tokens))
                     self.assertEqual(set(out), {"systemMessage"})
@@ -369,7 +343,7 @@ class SessionStartTest(GuardTest):
             "startup": dict(source="startup"),
             "clear": dict(source="clear"),
             "compact": dict(source="compact"),
-            "below warn": dict(context_tokens=WARN - 1),
+            "below the stop": dict(context_tokens=HIGH - 1),
             "no context_tokens": dict(context_tokens=None),
             "cache warm": dict(prompt_cache_likely_expired=False),
             "cache flag absent": dict(prompt_cache_likely_expired=None),
@@ -399,7 +373,7 @@ class InternalErrorTest(GuardTest):
         # ~/.claude is a plain file, so the guard cannot create its state directory.
         with open(os.path.join(self.home, ".claude"), "w", encoding="utf-8") as f:
             f.write("not a directory")
-        code, out, err = self.run_guard(self.prompt(WARN))
+        code, out, err = self.run_guard(self.prompt(HIGH))
         self.assertEqual(code, 0, err)
         self.assertEqual(err, "")
         self.assertEqual(len(out.strip().splitlines()), 1)

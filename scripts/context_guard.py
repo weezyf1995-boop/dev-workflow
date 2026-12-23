@@ -2,8 +2,7 @@
 """Context-budget hooks for the dev workflow.
 Rules live in ~/.claude/dev-workflow.md under "Context budget".
 Events:
-  UserPromptSubmit: past WARN, tell the user and brief Claude once to relay at the next phase boundary
-    (or the next task boundary when no workflow step is under way). Past HIGH, the stop: a prompt is
+  UserPromptSubmit: silent below HIGH. Past HIGH, the stop: a prompt is
     refused unless it is `relay`, a housekeeping slash command, a `frozen override` (the frozen
     tripwire's, which starts no new work), a background subagent's report coming back (see
     subagent_report), or starts with `override`, which lets the session run on for OVERRIDE_SPAN
@@ -18,7 +17,7 @@ Installed at user level and in the project: the user-level copy exits 0 silently
 $CLAUDE_PROJECT_DIR/.claude/hooks/ holds a file of its name, so each hook acts once."""
 import json, os, re, sys
 
-WARN, HIGH = 200_000, 400_000   # tokens in context (1M window; baseline is 30-100k)
+HIGH = 400_000                  # tokens in context (1M window; baseline is 30-100k)
 OVERRIDE_SPAN = 100_000         # how much further an `override` lets a session run past the stop
 BIG_OUTPUT = 8_000              # characters of tool output
 TASK_OPEN, TASK_CLOSE = "<task-notification>", "</task-notification>"
@@ -103,7 +102,7 @@ def prompt_submit(d, ctx):
     session = d.get("session_id")
     os.makedirs(STATE, exist_ok=True)
 
-    if ctx >= HIGH and not overridden(session, ctx):
+    if not overridden(session, ctx):
         prompt = (d.get("prompt") or "").strip()
         word = prompt.split(None, 1)[0].lower().rstrip(".,:;!") if prompt else ""
         if word.startswith("/") and word[1:].split(":")[-1] in HOUSEKEEPING:
@@ -129,25 +128,15 @@ def prompt_submit(d, ctx):
             f"Context {k(ctx)}, past the {k(HIGH)} stop. Send `relay` to have Claude hand off to a fresh "
             f"session, or start your message with `override` to carry on for another {k(OVERRIDE_SPAN)}.")})
 
-    # Housekeeping is Claude's: the tiers end in a relay, never in asking the user to /compact.
-    if ctx >= HIGH:
-        tier, where = "high", "the next boundary of any kind (a step, a ticket landing)"
-        msg = f"Context {k(ctx)}, past the stop under an override. Claude relays at the next boundary."
-    else:
-        tier = "warn"
-        where = ("the next phase boundary (spec published, tickets and wave plan written, an /implement "
-                 "run landed), never mid-grill or mid-ticket; when no workflow step is under way, the next "
-                 "task boundary (a request answered, a fix landed)")
-        msg = (f"Context {k(ctx)}. Claude relays to a fresh session at the next phase boundary, "
-               "or the next task boundary outside the workflow.")
-    res = {"systemMessage": msg}
-    flag = flag_path(session, tier)
+    # Under an override. Housekeeping is Claude's: this ends in a relay, never in asking the user to /compact.
+    res = {"systemMessage": f"Context {k(ctx)}, past the stop under an override. Claude relays at the next boundary."}
+    flag = flag_path(session, "high")
     if not os.path.exists(flag):
         open(flag, "w").close()
         res["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "additionalContext": (
-            f"Context budget (dev workflow): this conversation is at about {k(ctx)} tokens; at {k(HIGH)} "
-            "the session stops taking new work. Steer toward the boundary and keep tool output short. "
-            f"At {where}, relay: " + RELAY_STEPS)}
+            f"Context budget (dev workflow): this conversation is at about {k(ctx)} tokens, past the "
+            f"{k(HIGH)} stop under an override. Steer toward the boundary and keep tool output short. "
+            "At the next boundary of any kind (a step, a ticket landing), relay: " + RELAY_STEPS)}
     done(res)
 
 
@@ -175,7 +164,7 @@ def main(d):
         if d.get("agent_id"):
             done()
         ctx = last_context(d.get("transcript_path"))
-        if ctx < WARN:
+        if ctx < HIGH:
             done()
         prompt_submit(d, ctx)
 
@@ -210,7 +199,7 @@ def main(d):
 
     if ev == "SessionStart":
         ctx = d.get("context_tokens") or 0
-        if d.get("source") in ("resume", "fork") and ctx >= WARN and d.get("prompt_cache_likely_expired"):
+        if d.get("source") in ("resume", "fork") and ctx >= HIGH and d.get("prompt_cache_likely_expired"):
             done({"systemMessage": (
                 f"Resuming re-sends {k(ctx)} tokens with a cold cache. If the last task is done, "
                 "/clear and start from the ticket or a /handoff file instead."
