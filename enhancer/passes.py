@@ -12,7 +12,9 @@ reads (enhancer/rules.py), and runs the whole pipeline:
   put them in the Judge's order behind the Candidates the last Pass did not
   judge; judge at most JUDGE_CAP of them (in the first Pass, at most
   JUDGE_CAP for each week; writing Evidence for every one,
-  judged or not, as it goes); record the real ones in the Lesson ledger
+  judged or not, as it goes; a verdict that would bring words the privacy
+  check refuses into the ledger counts as not judged); record the real ones
+  in the Lesson ledger
   under their signatures, counting each session once per signature across
   Passes (a carried Candidate's session may already be counted); read the
   rulings on every earlier Pass issue that still has a Proposal (a ticket
@@ -278,14 +280,19 @@ def _count_rounds(judge, history, start, end):
     return rounds, len(seen)
 
 
-def _judge_all(found, over, judge, known, evidence):
+def _judge_all(found, over, judge, known, evidence, refusals):
     """Judge the Candidates in found; over is the rest, over the cap.
     Returns (findings by signature,
     Harness faults by grouping key, count not judged, the session of each
     Candidate judged real). A Candidate over the
     cap, or whose judge call fails, is not judged; its Evidence says so, and
     the next Pass judges it first. A signature coined by an earlier Candidate
-    in this Pass is offered to the later ones."""
+    in this Pass is offered to the later ones.
+
+    A verdict that coins a signature the privacy check refuses, or describes
+    it in words the check refuses, is not judged either: its words would enter
+    the ledger, and a later Pass, which cannot check them against the sessions
+    read now, could post them."""
     findings, harness, not_judged, real = {}, collections.Counter(), 0, []
     known = list(known)
     for candidate in over:
@@ -300,6 +307,14 @@ def _judge_all(found, over, judge, known, evidence):
             continue
         except Exception as err:
             raise PassFailed("the Judge failed: %s: %s" % (type(err).__name__, err))
+        coined = verdict.verdict == "real" and verdict.signature not in (s for s, _ in known)
+        if coined:
+            reasons = refusals(verdict.signature + "\n" + verdict.description)
+            if reasons:
+                not_judged += 1
+                evidence.write(candidate, error="the privacy check refused the verdict: %s"
+                               % "; ".join(reasons))
+                continue
         evidence.write(candidate, verdict)
         if verdict.verdict == "real":
             real.append(candidate.session)
@@ -308,7 +323,7 @@ def _judge_all(found, over, judge, known, evidence):
                 f = findings[verdict.signature] = {"description": verdict.description,
                                                    "scope": verdict.scope, "costly": False,
                                                    "sessions": set()}
-                if verdict.signature not in (s for s, _ in known):
+                if coined:
                     known.append((verdict.signature, verdict.description))
             if verdict.scope == ledgers.CROSS_REPO:
                 f["scope"] = ledgers.CROSS_REPO
@@ -589,10 +604,20 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     to_judge, over = _split(carried, filters.find_candidates(read_sessions), starts, first)
     found = to_judge + over
 
+    excerpts = [text for c in found for text in (c.asked, c.before, c.event, c.after)]
+    # Carried Candidates' folders too: their sessions were read by an earlier Pass.
+    try:
+        names = sorted(set(privacy.folder_names(folders.values())) | set(history.names()))
+    except Exception as err:
+        raise PassFailed("the Commit history could not be read: %s" % _one_line(err))
+
+    def refusals(text):
+        return privacy.refusals(text, excerpts, names)
+
     try:
         evidence = _Evidence(evidence_folder, pass_id, now, folders, starts)
         findings, harness, not_judged, real = _judge_all(to_judge, over, judge, ledger.known(),
-                                                         evidence)
+                                                         evidence, refusals)
     except OSError as err:
         raise PassFailed("Evidence could not be written: %s" % err)
     new_sessions = {}
@@ -631,13 +656,7 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held,
                               tracker.short_ref, board)
 
-    excerpts = [text for c in found for text in (c.asked, c.before, c.event, c.after)]
-    # Carried Candidates' folders too: their sessions were read by an earlier Pass.
-    try:
-        names = sorted(set(privacy.folder_names(folders.values())) | set(history.names()))
-    except Exception as err:
-        raise PassFailed("the Commit history could not be read: %s" % _one_line(err))
-    reasons = privacy.refusals(title + "\n" + body, excerpts, names)
+    reasons = refusals(title + "\n" + body)
     if reasons:
         raise PassFailed("the privacy check refused the issue: %s" % "; ".join(reasons))
     try:

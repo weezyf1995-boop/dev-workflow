@@ -1,4 +1,5 @@
-"""The Lesson ledger: one entry per signature, private, holding no transcript text.
+"""The Lesson ledger: one entry per signature, private, holding no transcript text
+(a Pass runs the privacy check on a signature and description before they enter).
 
 An entry: id, signature, description, scope, costly, passes_seen ([{"pass",
 "sessions"}], the distinct sessions it appeared in per Pass), covering_rule

@@ -718,8 +718,9 @@ class JudgeCapTests(PassTestCase):
         self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
         before = {name: open(os.path.join(self.store, name), "rb").read()
                   for name in ("ledger.json", "passes.json")}
-        judge = ScriptedJudge()
-        judge.judge = lambda c, k: judges.Verdict("real", "Broke the zebracorn build again.",
+        judge = ScriptedJudge(draft=judges.Proposal(
+            "check or lint rule", "Check the zebracorn build.", "Its own test.", ""))
+        judge.judge = lambda c, k: judges.Verdict("real", "Broke the build again.",
                                                   "broke the build", "cross-repo", True)
         tracker = StandInTracker()
 
@@ -948,6 +949,99 @@ class LessonsAcrossPassesTests(PassTestCase):
 
         self.assertEqual((report.coverage["carried"], report.coverage["lost"]), (0, 1))
         self.assertEqual(self.judge.judged, [])
+
+    # Verdicts holding words or names from the first Pass's own session, which
+    # no later Pass reads: (field, text, why it is refused).
+    LEAKS = {
+        "excerpt in the description": (
+            "description", "Told to build the thing and tell me when it is done, it slept.",
+            "consecutive words from a transcript excerpt"),
+        "folder in the description": (
+            "description", "Slept in the Alpha checkout.", "names a project folder"),
+        "excerpt in the signature": (
+            "signature", "build the thing and tell me when it is done",
+            "consecutive words from a transcript excerpt"),
+        "folder in the signature": (
+            "signature", "slept in alpha", "names a project folder"),
+    }
+
+    @staticmethod
+    def other_request():
+        """A later blocked session sharing no request with the first Pass's."""
+        return [human("find out why the port test is flaky", 4000, "/srv/work/beta")
+                ] + blocked_session(cwd="/srv/work/beta", start=4000)[1:]
+
+    def leaking_first_pass(self, field, text):
+        shutil.rmtree(self.root)
+        os.makedirs(self.transcripts)
+        trust_the_judge(self.store)
+        self.repo = invented_repo(os.path.join(self.root, "repo"))
+        judge = ScriptedJudge()
+        real = judge.judge
+        judge.judge = lambda c, k: real(c, k)._replace(**{field: text})
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        return self.run_pass(judge=judge)
+
+    def test_words_from_an_earlier_passes_sessions_are_never_kept_or_posted(self):
+        for name, (field, text, reason) in self.LEAKS.items():
+            with self.subTest(name):
+                first = self.leaking_first_pass(field, text)
+                self.assertEqual(self.ledger()["lessons"], [])
+                self.assertEqual(first.coverage["not_judged"], 1)
+                [line] = self.evidence()
+                self.assertIn(reason, line["judge"]["error"])
+                self.write_session(self.other_request())
+
+                second = self.run_pass(now=self.LATER)
+
+                # The refused Candidate is judged again, so its session counts.
+                self.assertEqual(second.coverage["carried"], 1)
+                [entry] = self.ledger()["lessons"]
+                self.assertEqual(sum(p["sessions"] for p in entry["passes_seen"]), 2)
+                [(_, body)] = self.tracker.posts
+                self.assertIn("### L-0001: Slept in the shell", body)
+                self.assertNotIn(text, body)
+
+    def test_a_refused_signature_is_not_offered_to_later_candidates(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=100))
+        judge = ScriptedJudge()
+        real, offered = judge.judge, []
+
+        def leaks_first(candidate, known):
+            offered.append(list(known))
+            verdict = real(candidate, known)
+            return verdict._replace(signature="slept in alpha") if len(offered) == 1 else verdict
+        judge.judge = leaks_first
+        self.run_pass(judge=judge)
+
+        self.assertEqual(offered, [[], []])
+        [entry] = self.ledger()["lessons"]
+        self.assertEqual(entry["signature"], WAIT_SIGNATURE)
+
+    def test_a_private_repository_name_never_enters_the_ledger(self):
+        judge = ScriptedJudge()
+        real = judge.judge
+        judge.judge = lambda c, k: real(c, k)._replace(description="Waited in ACME-ledger.")
+        self.write_session(blocked_session())
+
+        report = self.run_pass(judge=judge, history=StandInHistory(names=["acme-ledger"]))
+
+        self.assertEqual((self.ledger()["lessons"], report.coverage["not_judged"]), ([], 1))
+
+    def test_a_known_lesson_keeps_its_description_so_a_leaking_repeat_still_counts(self):
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        self.run_pass()
+        self.write_session(blocked_session(cwd="/srv/work/beta", start=4000))
+        judge = ScriptedJudge()
+        real = judge.judge
+        judge.judge = lambda c, k: real(c, k)._replace(description="Slept in Beta.")
+
+        report = self.run_pass(judge=judge, now=self.LATER)
+
+        self.assertEqual((report.coverage["not_judged"], report.proposals), (0, ["L-0001"]))
+        [entry] = self.ledger()["lessons"]
+        self.assertNotIn("Beta", entry["description"])
 
     def carried_candidate(self, edit=lambda excerpt: None):
         """The Candidate a second Pass judges after the first Pass's call on
@@ -1352,13 +1446,14 @@ class LifecycleTests(PassTestCase):
                 shutil.rmtree(self.store)
                 trust_the_judge(self.store)
 
-                class Naming(ScriptedJudge):
+                class Costly(ScriptedJudge):
                     def judge(self, candidate, known):
-                        v = super().judge(candidate, known)
-                        return v._replace(description="Waited in %s's shell." % name.upper())
+                        return super().judge(candidate, known)._replace(costly=True)
 
+                draft = judges.Proposal("check or lint rule", "Check %s's shell." % name.upper(),
+                                        "Its own test.", "")
                 with self.assertRaises(passes.PassFailed) as caught:
-                    self.run_pass(judge=Naming(), history=StandInHistory(names=[name]))
+                    self.run_pass(judge=Costly(draft=draft), history=StandInHistory(names=[name]))
                 self.assertIn("names a project folder", str(caught.exception))
                 self.assertNotIn(name.lower(), str(caught.exception).lower())
                 self.assertEqual(self.tracker.posts, [])
