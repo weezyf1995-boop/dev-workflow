@@ -354,6 +354,7 @@ class WholePassTests(PassTestCase):
             self.assertIn("Blocked: sleep", line["excerpt"]["event"])
             self.assertIn("make all", line["excerpt"]["before"])
             self.assertEqual(line["excerpt"]["after"], "carry on")
+            self.assertIn("build the thing", line["excerpt"]["asked"])
             self.assertEqual(line["judge"]["verdict"], "real")
 
     def test_mistake_in_one_session_posts_no_proposal(self):
@@ -947,6 +948,27 @@ class LessonsAcrossPassesTests(PassTestCase):
 
         self.assertEqual((report.coverage["carried"], report.coverage["lost"]), (0, 1))
         self.assertEqual(self.judge.judged, [])
+
+    def carried_candidate(self, edit=lambda excerpt: None):
+        """The Candidate a second Pass judges after the first Pass's call on
+        it failed, with its Evidence line's excerpt edited in between."""
+        self.write_session(blocked_session(cwd="/srv/work/alpha"))
+        first = self.run_pass(judge=ScriptedJudge(fail_judge_on="Blocked: sleep"))
+        path = os.path.join(self.store, "evidence", first.pass_id + ".jsonl")
+        with open(path, encoding="utf-8") as f:
+            [line] = [json.loads(line) for line in f if line.strip()]
+        edit(line["excerpt"])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+        self.run_pass(now=self.LATER)
+        [candidate] = self.judge.judged
+        return candidate
+
+    def test_a_carried_candidate_keeps_what_the_agent_was_asked(self):
+        self.assertIn("build the thing", self.carried_candidate().asked)
+
+    def test_a_carried_candidate_from_before_evidence_held_the_request_is_still_judged(self):
+        self.assertEqual(self.carried_candidate(lambda e: e.pop("asked")).asked, "")
 
 
 class ProposalTests(PassTestCase):
@@ -1859,6 +1881,8 @@ class FailedPassTests(PassTestCase):
 
     def test_privacy_check_refuses_and_nothing_is_posted_or_saved(self):
         cases = {
+            "request": ("Teach agents to build the thing and tell me when it is done.",
+                        "consecutive words from a transcript excerpt"),
             "excerpt": ("Agents should know: to wait for a condition, poll with an until-loop.",
                         "consecutive words from a transcript excerpt"),
             "folder": ("Teach the agents working in Beta to poll.",

@@ -99,6 +99,10 @@ scope is "cross-repo" when the mistake could happen in any repository, \
 turns show the user had to give a ruling, a commit was reverted, or the user reported a \
 bug that had shipped.
 
+What the agent was last asked to do:
+<<<
+{asked}
+>>>
 Agent turn before the event:
 <<<
 {before}
@@ -200,6 +204,7 @@ EVENTS = {
 def judge_prompt(candidate, known):
     listed = "\n".join("- %s: %s" % pair for pair in known) or "(none yet)"
     return JUDGE_PROMPT.format(what=EVENTS[candidate.signal], known=listed, privacy=PRIVACY,
+                               asked=candidate.asked or "(none)",
                                before=candidate.before or "(none)", event=candidate.event,
                                after=candidate.after or "(none)")
 

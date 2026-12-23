@@ -18,7 +18,7 @@ The two Bars, both required:
 
 The labelled set is <store>/labelled/set.json, a JSON object:
   "candidates": Candidates as the Filter writes them (signal, session as
-      [kind, id], position, grouping_key, before, event, after), each with a
+      [kind, id], position, grouping_key, before, event, after, asked), each with a
       human "label": "real", "harness" or "none".
   "sessions": the fully read sessions, each {"transcript": a transcript file
       name in <store>/labelled/sessions/, in the raw shape the CLI writes, with
@@ -141,9 +141,9 @@ def fingerprints():
     known = [("signature %d" % n, "Description %d." % n) for n in range(200)]
     prompts = []
     for signal in filters.SIGNALS:
-        full = filters.Candidate(signal, None, 0, None, *[long_text] * 3)
+        full = filters.Candidate(signal, None, 0, None, *[long_text] * 4)
         prompts.append(judges.judge_prompt(full, known))
-        prompts.append(judges.judge_prompt(full._replace(before="", after=""), []))
+        prompts.append(judges.judge_prompt(full._replace(before="", after="", asked=""), []))
     with open(FILTER_CODE, "rb") as f:
         code = f.read()
     return {"judge_prompt": _digest(json.dumps(prompts).encode("utf-8")),
@@ -208,7 +208,7 @@ def _labelled_candidate(data):
         raise ValueError("a Candidate's signal is not one of %s" % ", ".join(filters.SIGNALS))
     return filters.Candidate(data["signal"], sessions.SessionRef(*data["session"]),
                              data["position"], data.get("grouping_key"), data.get("before", ""),
-                             data["event"], data.get("after", ""))
+                             data["event"], data.get("after", ""), data.get("asked", ""))
 
 
 def _labelled_session(folder, data):

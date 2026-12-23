@@ -35,9 +35,9 @@ from enhancer import rules as repo_rules  # noqa: E402
 from enhancer import run as cli  # noqa: E402
 from enhancer import sessions  # noqa: E402
 from enhancer import tracker as trackers  # noqa: E402
-from test_enhancer_pass import (NOW, WAIT_BLOCK, WORKFLOW_TEXT, blocked_session,  # noqa: E402
-                                denial, invented_repo, subagent_records, tree,
-                                trust_the_judge)
+from test_enhancer_pass import (NOW, WAIT_BLOCK, WORKFLOW_TEXT, assistant,  # noqa: E402
+                                blocked_session, denial, human, invented_repo,
+                                subagent_records, tree, trust_the_judge)
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -138,6 +138,52 @@ class VpsSessionsContractTests(TempTestCase):
         self.assertEqual([t.hook_blocks for t in session.turns if t.hook_blocks], [])
         self.assertEqual(candidates.find_candidates([session]), [])
 
+    def asked(self, *said):
+        """What the Filter says the agent was asked, when a person wrote these
+        messages in turn and then corrected the agent."""
+        cwd = "/srv/work/alpha"
+        records = [human(text, i, cwd) for i, text in enumerate(said)]
+        records += [assistant("Done, notes rewritten.", 20, cwd),
+                    human("no, that is wrong", 21, cwd)]
+        path = self.write_transcript(records)
+        turns = sessions.read_transcript(path)[2]
+        [c] = candidates.thread_candidates(sessions.SessionRef("vps", "s1"), turns)
+        return c.asked
+
+    def test_a_correction_carries_the_request_before_the_agents_turn(self):
+        self.assertEqual(self.asked("start here", "tidy the notes"), "tidy the notes")
+        self.assertEqual(self.asked(), "")
+
+    def test_a_command_with_words_of_its_own_is_a_request(self):
+        command = ("<command-message>build</command-message>\n<command-name>/build</command-name>"
+                   "\n<command-args>the release notes</command-args>")
+        self.assertEqual(self.asked("start here", command), "/build the release notes")
+
+    def test_text_the_cli_wrote_is_not_a_request(self):
+        for noise in ("<command-name>/clear</command-name><command-args></command-args>",
+                      "<local-command-stdout>ok</local-command-stdout>",
+                      "<system-reminder>Be brief.</system-reminder>",
+                      "<system-reminder>Be brief.</system-reminder>\n"
+                      "<cross-session-message from=\"b\">Done.</cross-session-message>",
+                      "<side-sessions-event>A session ended.</side-sessions-event>",
+                      "This session is being continued from a previous conversation."):
+            with self.subTest(noise=noise):
+                self.assertEqual(self.asked("tidy the notes", noise), "tidy the notes")
+
+    def test_a_persons_words_after_a_wrapper_are_still_a_request(self):
+        for said, kept in (
+                ("<!-- reply -->\n> The old line.\n\nuse the short one",) * 2,
+                ("<pasted_content id=\"1\">\na log\n</pasted_content>\nfix this",) * 2,
+                ("why does it log <command-name>/x</command-name><command-args>y"
+                 "</command-args>?", "why does it log ?"),
+                ("<system-reminder>\nBe brief.\n</system-reminder>\ntidy the index",
+                 "tidy the index")):
+            with self.subTest(said=said):
+                self.assertEqual(self.asked("tidy the notes", said), kept)
+
+    def test_a_long_request_is_capped_like_the_other_excerpts(self):
+        self.assertEqual(self.asked("word " * 2000), candidates.clip("word " * 2000))
+
     def test_hook_block_becomes_a_candidate_with_its_context(self):
         self.write_transcript(blocked_session(follow_up="fine, carry on"))
         found = candidates.find_candidates(
@@ -147,6 +193,7 @@ class VpsSessionsContractTests(TempTestCase):
         self.assertEqual(c.grouping_key, "Bash: Blocked sleep N followed by")
         self.assertIn("Starting the build", c.before)
         self.assertIn("make all", c.before)
+        self.assertEqual(c.asked, "please build the thing and tell me when it is done")
         self.assertEqual(c.after, "fine, carry on")
 
     def test_unreadable_and_temp_sessions_are_counted_not_read(self):
@@ -276,7 +323,13 @@ class RealJudgeTests(TempTestCase):
     def candidate(self):
         return candidates.Candidate("hook block", sessions.SessionRef("vps", "s1"), 3,
                                     "Bash: Blocked sleep", "before text", "block text",
-                                    "after text")
+                                    "after text", "")
+
+    def test_judge_prompt_says_what_the_agent_was_asked(self):
+        prompt = judges.judge_prompt(self.candidate()._replace(asked="tidy the notes"), [])
+        self.assertIn("last asked to do:\n<<<\ntidy the notes\n>>>", prompt)
+        prompt = judges.judge_prompt(self.candidate(), [])
+        self.assertIn("last asked to do:\n<<<\n(none)\n>>>", prompt)
 
     def test_judge_prompt_carries_context_and_known_signatures(self):
         prompt = judges.judge_prompt(self.candidate(), [("waited in the shell", "Waited.")])

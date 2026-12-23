@@ -138,7 +138,8 @@ class _Evidence:
             excerpt = data["excerpt"]
             found.append((filters.Candidate(
                 data["signal"], sessions.SessionRef(*data["session"]), data["position"],
-                data["grouping_key"], excerpt["before"], excerpt["event"], excerpt["after"]),
+                data["grouping_key"], excerpt["before"], excerpt["event"], excerpt["after"],
+                excerpt.get("asked", "")),
                 data["folder"], data.get("started")))
         return found, lost
 
@@ -174,7 +175,7 @@ class _Evidence:
                 "position": candidate.position,
                 "grouping_key": candidate.grouping_key,
                 "excerpt": {"before": candidate.before, "event": candidate.event,
-                            "after": candidate.after},
+                            "after": candidate.after, "asked": candidate.asked},
                 "judge": outcome}
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
@@ -630,7 +631,7 @@ def run_pass(sources, judge, tracker, history, store, now, repo=REPO):
     title, body = _issue_text(pass_id, now, drafted, harness, ledger, coverage, rules, not_held,
                               tracker.short_ref, board)
 
-    excerpts = [text for c in found for text in (c.before, c.event, c.after)]
+    excerpts = [text for c in found for text in (c.asked, c.before, c.event, c.after)]
     # Carried Candidates' folders too: their sessions were read by an earlier Pass.
     try:
         names = sorted(set(privacy.folder_names(folders.values())) | set(history.names()))

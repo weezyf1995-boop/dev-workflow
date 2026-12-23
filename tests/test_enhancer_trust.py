@@ -343,6 +343,7 @@ class ChangeTests(MeasureTestCase):
     def test_a_cut_made_while_filling_in_the_prompt_counts_as_the_prompt(self):
         fill = judges.judge_prompt
         cuts = {
+            "asked": lambda c, known: fill(c._replace(asked=c.asked[:1400]), known),
             "before": lambda c, known: fill(c._replace(before=c.before[:1400]), known),
             "event": lambda c, known: fill(c._replace(event=c.event[:1400]), known),
             "after": lambda c, known: fill(c._replace(after=c.after[:1400]), known),

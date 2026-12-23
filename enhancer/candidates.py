@@ -13,11 +13,12 @@ A subagent's "user" turns are briefs, so they are never corrections.
 
 A Candidate carries its signal, its session reference and position, a grouping
 key (for a block or denial, the tool and the reason with its arguments
-stripped; None for a correction) and the context the Judge needs: the
-assistant turn before, the event itself and the next turn a person wrote,
-where there is one. Excerpts are capped so one long turn cannot swamp the
-Judge. Candidates come out in session order, and within a session in the
-order of its turns, the parent's before its subagents'.
+stripped; None for a correction) and the context the Judge needs: what the
+agent was last asked before the event, the assistant turn before, the event
+itself and the next turn a person wrote, where there is one. Excerpts are
+capped so one long turn cannot swamp the Judge. Candidates come out in session
+order, and within a session in the order of its turns, the parent's before its
+subagents'.
 """
 import json
 import re
@@ -32,8 +33,10 @@ SIGNALS = (HOOK_BLOCK, DENIAL, CORRECTION_SIGNAL)
 EXCERPT_CHARS = 1500
 KEY_WORDS = 5  # enough to name the kind of block
 
-# event is the block's or denial's reason, or the person's message.
-Candidate = namedtuple("Candidate", "signal session position grouping_key before event after")
+# event is the block's or denial's reason, or the person's message. asked is
+# what the agent was last asked before it, empty when nothing was found.
+Candidate = namedtuple("Candidate", "signal session position grouping_key before event after "
+                                    "asked")
 
 # Correction phrasings, written from generic English: a person saying no,
 # saying it was wrong, repeating an instruction, asking why, or asking to undo.
@@ -52,7 +55,14 @@ CORRECTION = re.compile(r"""(?ix)
     )""")
 # A person's turn that is not their own words: a resumed session's summary or
 # a command's output the CLI wraps in tags.
-NOT_TYPED = re.compile(r"^\s*(<|This session is being continued)")
+RESUMED = "This session is being continued"
+NOT_TYPED = re.compile(r"^\s*(<|%s)" % RESUMED)
+# What the CLI adds to a person's turn. Their own words can follow it.
+CLI_ADDED = re.compile(r"<(system-reminder|(?:local-)?command-[\w-]+|cross-session-message"
+                       r"|side-sessions-event)\b[^>]*>.*?</\1>", re.S)
+# A command as the CLI records it. One given words of its own is a request.
+COMMAND = re.compile(r"\s*(?=<command-).*?<command-name>\s*(\S+)\s*</command-name>.*?"
+                     r"<command-args>\s*(\S.*?)\s*</command-args>", re.S)
 
 # Words a grouping key may keep: the generic vocabulary of hook, harness and
 # permission messages. Anything else in a reason (a name, a command, an argument) is
@@ -130,6 +140,21 @@ def describe(turn):
     return "\n".join(parts)
 
 
+def last_asked(turns, i):
+    """What the agent was last asked before turn i: a person's own words, a
+    command given with words of its own, or a subagent's brief."""
+    for turn in reversed(turns[:i]):
+        if turn.speaker not in ("user", "brief"):
+            continue
+        command = COMMAND.match(turn.text)
+        if command:
+            return "%s %s" % command.groups()
+        words = CLI_ADDED.sub("", turn.text).strip()
+        if words and not words.startswith(RESUMED):
+            return words
+    return ""
+
+
 def is_correction(turns, i):
     """A person's message directly after an assistant turn that matches a
     correction phrasing. Tool results and interrupt markers in between are not
@@ -155,12 +180,14 @@ def thread_candidates(ref, turns):
                 after = next((t.text for t in turns[i + 1:] if t.speaker == "user"), "")
                 found.append(Candidate(signal, ref, turn.position,
                                        grouping_key(event, denial=signal == DENIAL),
-                                       clip(before), clip(event["reason"]), clip(after)))
+                                       clip(before), clip(event["reason"]), clip(after),
+                                       clip(last_asked(turns, i))))
         if is_correction(turns, i):
             before = next(describe(t) for t in reversed(turns[:i]) if t.speaker == "assistant")
             after = next((t.text for t in turns[i + 1:] if t.speaker == "user"), "")
             found.append(Candidate(CORRECTION_SIGNAL, ref, turn.position, None,
-                                   clip(before), clip(turn.text), clip(after)))
+                                   clip(before), clip(turn.text), clip(after),
+                                   clip(last_asked(turns, i))))
     return found
 
 
