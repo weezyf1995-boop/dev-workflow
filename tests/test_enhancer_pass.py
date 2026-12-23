@@ -664,6 +664,33 @@ class SignalTests(PassTestCase):
                          "- Candidates not judged go first in the next Pass.\n")
 
 
+class QuotedReplyTests(PassTestCase):
+    """The app puts the passage a person replies to above their own words."""
+
+    def corrections(self, message):
+        shutil.rmtree(self.transcripts)
+        shutil.rmtree(self.store)
+        trust_the_judge(self.store)
+        self.write_session(corrected_session(correction=message))
+        self.run_pass()
+        return [c.event for c in self.judge.judged if c.signal == "correction"]
+
+    def test_a_correction_under_a_quoted_reply_is_a_candidate_with_its_quote(self):
+        for marker in ("<!-- reply -->", "<!-- reply 2 -->"):
+            with self.subTest(marker):
+                message = marker + "\n> I deleted the old changelog.\n\n" + CORRECTION_MESSAGE
+                self.assertEqual(self.corrections(message), [message])
+
+    def test_a_correction_under_the_second_of_two_quoted_replies_is_a_candidate(self):
+        message = ("<!-- reply 1 -->\n> The notes are done.\n\nthanks\n\n"
+                   "<!-- reply 2 -->\n> I deleted the old changelog.\n\nPut it back.")
+        self.assertEqual(self.corrections(message), [message])
+
+    def test_a_correction_phrasing_only_in_the_quote_is_not_a_candidate(self):
+        self.assertEqual(self.corrections(
+            "<!-- reply 1 -->\n> No, that is wrong.\n> Don't undo it.\n\ngo ahead"), [])
+
+
 class JudgeCapTests(PassTestCase):
     """At most 150 Candidates a Pass, in the spec's order; the rest carry."""
 

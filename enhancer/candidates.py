@@ -57,6 +57,8 @@ CORRECTION = re.compile(r"""(?ix)
 # a command's output the CLI wraps in tags.
 RESUMED = "This session is being continued"
 NOT_TYPED = re.compile(r"^\s*(<|%s)" % RESUMED)
+# A passage the person replies to, which the app quotes above their own words.
+QUOTED_REPLY = re.compile(r"<!-- reply(?: \d+)? -->[ \t]*(?:\n>.*)*")
 # What the CLI adds to a person's turn. Their own words can follow it.
 CLI_ADDED = re.compile(r"<(system-reminder|(?:local-)?command-[\w-]+|cross-session-message"
                        r"|side-sessions-event)\b[^>]*>.*?</\1>", re.S)
@@ -157,10 +159,12 @@ def last_asked(turns, i):
 
 def is_correction(turns, i):
     """A person's message directly after an assistant turn that matches a
-    correction phrasing. Tool results and interrupt markers in between are not
-    turns anyone spoke, so they do not break "directly after"."""
+    correction phrasing in their own words, not in a passage they quote. Tool
+    results and interrupt markers in between are not turns anyone spoke, so
+    they do not break "directly after"."""
     turn = turns[i]
-    if turn.speaker != "user" or NOT_TYPED.search(turn.text) or not CORRECTION.search(turn.text):
+    words = QUOTED_REPLY.sub("", turn.text)
+    if turn.speaker != "user" or NOT_TYPED.search(words) or not CORRECTION.search(words):
         return False
     spoken = [t for t in turns[:i] if t.speaker in ("user", "assistant", "brief")]
     return bool(spoken) and spoken[-1].speaker == "assistant"
